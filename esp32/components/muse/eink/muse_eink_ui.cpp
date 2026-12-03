@@ -122,6 +122,7 @@ struct TouchEvent {
     bool down;
     int64_t time_us;
     uint32_t epoch;
+    bool lost = false;   /* the press ended unread (touch_lost): no tap */
 };
 static QueueHandle_t s_touch_q;
 static std::atomic<bool> s_mic_visible{};
@@ -157,9 +158,10 @@ static void touch_sample(bool down, int16_t nx, int16_t ny)
         /* As muse_ui.c's on_any_press. The pairing prompt draws no Confirm
          * control here: the whole screen is its Confirm, so on a touch board
          * one tap confirms it (a first setup or a re-setup), never as the
-         * talk key's press. The waking touch never does. */
+         * talk key's press. The waking touch never does, nor one last read
+         * up before the prompt armed (touch_task's reads, not this one). */
         if (!waking && muse_link_state() == MUSE_LINK_CONFIRM && muse_board->touch) {
-            (void)muse_link_confirm_key_press(muse_link_prompt_seq());
+            (void)muse_link_touch_press(false, muse_input_touch_press_seq());
         }
         muse_state_poke();
         t.swallow = false;
@@ -185,10 +187,69 @@ static void touch_sample(bool down, int16_t nx, int16_t ny)
     }
     /* A mic press keeps ownership until release, even if the finger moves. */
     if (!t.swallow && !t.mic && down != t.was_down) {
-        TouchEvent e = {t.x, t.y, down, esp_timer_get_time(), t.epoch};
+        TouchEvent e = {t.x, t.y, down, esp_timer_get_time(), t.epoch, false};
         if (xQueueSend(s_touch_q, &e, 0) == pdTRUE && !down && s_task) xTaskNotifyGive(s_task);
     }
     t.was_down = down;
+}
+
+/* Reads in a row that fail before a held press ends, as lost. */
+#define TOUCH_LOST_READS 3
+
+/* A held press the panel can no longer read: a mic press ends its talk turn, any other ends with no tap, and the
+ * finger read down again is the same press until it is read up. */
+static void touch_lost(void)
+{
+    TouchState &t = s_touch;
+    if (t.mic) {
+        muse_input_touch_talk(false);
+        t.mic = false;
+    } else {
+        TouchEvent e = {t.x, t.y, false, esp_timer_get_time(), t.epoch, true};
+        xQueueSend(s_touch_q, &e, 0);
+    }
+    t.swallow = true;
+}
+
+/* One read of the panel: touch_task's, and one as a prompt arms (arm_touch_read). One at a time (s_touch_lock). A
+ * read that fails is neither a lift nor a touch, for pairing's order or the UI: a held press stays (no tap, no end of
+ * its talk turn) until TOUCH_LOST_READS of them in a row end it as lost. */
+static SemaphoreHandle_t s_touch_lock;
+static int s_touch_failed;
+
+static void touch_read_once(void)
+{
+    int16_t x = 0, y = 0;
+    uint32_t seq = muse_link_prompt_seq();   /* before the read: a touch-down after one with no finger began after it */
+    int got = muse_board->touch_read(&x, &y);
+    if (got < 0) {
+        if (s_touch.was_down && !s_touch.swallow && ++s_touch_failed >= TOUCH_LOST_READS) {
+            touch_lost();
+        }
+        return;
+    }
+    s_touch_failed = 0;
+    muse_input_touch_sample(got > 0, seq);
+    touch_sample(got > 0, x, y);
+}
+
+/* As a prompt arms (muse_input_set_arm_touch_read: inside the arming, before it takes a press, on the arming task:
+ * ui_task for the setup prompt, the update ask's task for the update prompt): the panel read now, under the new
+ * showing, so no finger now counts as up for it and its first tap confirms however late touch_task reads next; a
+ * finger already down stays a touch from before. While the panel is paused, or a read under way holds it past a short
+ * wait (or before touch_task starts), a tap waits for touch_task's next read instead (the keys don't). False on a
+ * board with no touch panel. */
+static bool arm_touch_read(void)
+{
+    if (!muse_board->touch_read) {
+        return false;
+    }
+    if (!s_touch_task || s_paused || !s_touch_lock || xSemaphoreTake(s_touch_lock, pdMS_TO_TICKS(20)) != pdTRUE) {
+        return true;
+    }
+    touch_read_once();
+    xSemaphoreGive(s_touch_lock);
+    return true;
 }
 
 static void touch_task(void *arg)
@@ -205,11 +266,9 @@ static void touch_task(void *arg)
             continue;
         }
         vTaskDelay(pdMS_TO_TICKS(TOUCH_POLL_MS));
-        int16_t x = 0, y = 0;
-        uint32_t seq = muse_link_prompt_seq();   /* before the read: a touch-down after one with no finger began after it */
-        bool down = muse_board->touch_read(&x, &y);
-        muse_input_touch_sample(down, seq);
-        touch_sample(down, x, y);
+        xSemaphoreTake(s_touch_lock, portMAX_DELAY);
+        touch_read_once();
+        xSemaphoreGive(s_touch_lock);
     }
 }
 
@@ -711,6 +770,15 @@ static void dither_image(void)
     s_image_bits = bits;
 }
 
+/* A refresh that redraws the whole panel (a full one, or an image's) takes
+ * Link's setup prompt off show while it runs, its card included: the loop
+ * arms it again once that refresh is done (ui_task), so a press during it
+ * never confirms. */
+static void whole_refresh_hides_prompt(void)
+{
+    if (s_drawn.confirm) muse_link_prompt_hidden();
+}
+
 /* An image in four grays: each plane drawn through the target (which turns
  * it to the panel's orientation) and shown with one absolute grayscale
  * refresh. A panel without one gets the darker half as black. */
@@ -743,6 +811,7 @@ static bool present_image(void)
     }
     /* The framebuffer keeps the MSB plane: the black-and-dark half, for a
      * panel without four tones. */
+    whole_refresh_hides_prompt();
     if (planes && s_display.displayGrayscaleBase(freeink::GrayscaleMode::Absolute)) {
         s_display.copyGrayscaleBuffers(planes, planes + fb_len);
         s_display.displayGrayBuffer();
@@ -809,9 +878,13 @@ static void on_image(const ActionEvent &, void *)
 
 static void present(void)
 {
-    if (s_board_rendering && s_board_rendering->present)
-        return s_board_rendering->present(s_need_clean.exchange(false));
+    if (s_board_rendering && s_board_rendering->present) {
+        bool clean = s_need_clean.exchange(false);
+        if (clean) whole_refresh_hides_prompt();
+        return s_board_rendering->present(clean);
+    }
     bool clean = s_need_clean.exchange(false) || ++s_fast_count >= CLEAN_EVERY;
+    if (clean) whole_refresh_hides_prompt();
     int64_t t = esp_timer_get_time();
     s_display.displayBuffer(clean ? EInkDisplay::FULL_REFRESH : EInkDisplay::FAST_REFRESH);
     ESP_LOGD(TAG, "%s refresh %d ms", clean ? "full" : "fast", (int)((esp_timer_get_time() - t) / 1000));
@@ -859,7 +932,7 @@ static void handle_touch(void)
     static bool down;
     TouchEvent e;
     while (xQueueReceive(s_touch_q, &e, 0) == pdTRUE) {
-        if (e.epoch != s_navigation_epoch.load()) {
+        if (e.lost || e.epoch != s_navigation_epoch.load()) {
             down = false;
             continue;
         }
@@ -1002,8 +1075,9 @@ static void ui_task(void *arg)
         if (s_drawn.confirm && s_face.confirm) {
             if (presented) s_prompt_presents++;
             if (!s_board_rendering || !s_board_rendering->pending || !s_board_rendering->pending() ||
-                s_prompt_presents >= s_board_rendering->settle_presents)
-                muse_link_prompt_shown();
+                s_prompt_presents >= s_board_rendering->settle_presents) {
+                muse_link_prompt_shown();   /* the keys and the touch read as it arms (arm_touch_read) */
+            }
         } else {
             s_prompt_presents = 0;
         }
@@ -1079,8 +1153,10 @@ extern "C" esp_err_t muse_ui_start(void)
     s_art = (uint8_t *)heap_caps_malloc((size_t)(MUSE_PX_W * 5 + 7) / 8 * MUSE_PX_W * 5, MALLOC_CAP_SPIRAM);
     s_art_rows = (uint16_t *)heap_caps_malloc((size_t)MUSE_PX_W * 5 * ART_STRIP * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
     s_image_mutex = xSemaphoreCreateMutex();
+    s_touch_lock = xSemaphoreCreateMutex();
     s_touch_q = xQueueCreate(32, sizeof(TouchEvent));
-    if (!s_art || !s_art_rows || !s_image_mutex || !s_touch_q) return ESP_ERR_NO_MEM;
+    if (!s_art || !s_art_rows || !s_image_mutex || !s_touch_lock || !s_touch_q) return ESP_ERR_NO_MEM;
+    muse_input_set_arm_touch_read(arm_touch_read);
 
     s_board_rendering = board_rendering();
     if (s_board_rendering && s_board_rendering->begin) s_board_rendering->begin(&s_display);

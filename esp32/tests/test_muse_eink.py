@@ -42,7 +42,8 @@ class MuseEinkTest(unittest.TestCase):
 
         parts = {
             "eink_epoch.inc": section(ui, "void navigation_changed(", "void request_draw("),
-            "eink_touch.inc": section(ui, "struct TouchEvent {", "static void touch_task("),
+            "eink_touch.inc": section(ui, "struct TouchEvent {", "/* One read of the panel:"),
+            "eink_read.inc": section(ui, "/* One read of the panel:", "/* As a prompt arms"),
             "eink_face.inc": section(ui, "static void face_screen(", "static void draw_dots("),
             "eink_image.inc": section(ui, "static SemaphoreHandle_t s_image_mutex;", "/* ─── The loop"),
             "eink_pages.inc": section(ui, "static bool s_settings;", "void navigation_changed(")
@@ -50,6 +51,7 @@ class MuseEinkTest(unittest.TestCase):
                 + section(ui, "static void set_page(", "/* Touch events since"),
             "eink_handle_touch.inc": section(ui, "static void handle_touch(", "static void ui_task("),
             "eink_done.inc": section(ui, 'extern "C" void muse_ui_image_done(', 'extern "C" void muse_ui_image_hide('),
+            "eink_present.inc": section(ui, "static void present(void)", "static void draw("),
             "eink_fit.inc": section(settings, "static void fit(", "static void note("),
         }
         for name, content in parts.items():
@@ -99,6 +101,12 @@ class MuseEinkTest(unittest.TestCase):
 
     def test_queued_press_duration_uses_physical_edge_timestamps(self):
         self.run_case("touch_longpress")
+
+    def test_failed_panel_reads_keep_a_held_press_and_end_it_without_a_tap(self):
+        self.run_case("touch_failed_reads")
+
+    def test_a_whole_panel_refresh_takes_the_setup_prompt_off_show(self):
+        self.run_case("present_prompt")
 
     def test_utf8_width_and_capacity_truncation_preserve_codepoints(self):
         self.run_case("utf8")

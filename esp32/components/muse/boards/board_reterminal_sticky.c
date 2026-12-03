@@ -23,7 +23,6 @@
 #include "freertos/task.h"
 #include "muse_audio.h"
 #include "muse_board.h"
-#include "muse_input.h"
 #include "eink/muse_eink.h"
 #if CONFIG_MUSE_POWER_TEST
 #include <stdio.h>
@@ -186,22 +185,21 @@ static uint16_t sticky_touch_y(uint16_t raw)
     return raw < SCREEN_H ? SCREEN_H - 1 - raw : 0;
 }
 
-static bool touch_read(int16_t *x, int16_t *y)
+static int touch_read(int16_t *x, int16_t *y)
 {
     esp_lcd_touch_point_data_t point;
     uint8_t count = 0;
     if (!s_touch || esp_lcd_touch_read_data(s_touch) != ESP_OK ||
         esp_lcd_touch_get_data(s_touch, &point, &count, 1) != ESP_OK) {
-        muse_input_touch_unread();   /* no reading: neither a lift nor a touch */
-        return false;
+        return -1;   /* no reading: neither a lift nor a touch */
     }
     if (!count) {
-        return false;
+        return 0;
     }
     /* The pairing prompt's tap is the e-paper UI's (its whole screen is Confirm): no press from here. */
     *x = point.x < SCREEN_W ? point.x : SCREEN_W - 1;
     *y = sticky_touch_y(point.y);
-    return true;
+    return 1;
 }
 
 #if CONFIG_MUSE_STICKY_SD
