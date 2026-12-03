@@ -64,6 +64,7 @@
 
 #include "muse_audio.h"
 #include "muse_board.h"
+#include "muse_press_order.h"
 #include "muse_mem.h"
 
 static const char *TAG = "board";
@@ -182,6 +183,7 @@ static void flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
             memcpy(s_chunk[k], s_fb + (size_t)y * LCD_W * 2, CHUNK_BYTES);
             if (esp_lcd_panel_draw_bitmap(s_panel, 0, y, LCD_W, y + CHUNK_ROWS, s_chunk[k]) != ESP_OK) {
                 xSemaphoreGive(s_chunk_free);
+                muse_display_fault();   /* that piece isn't on the panel */
             }
             k ^= 1;
         }
@@ -194,23 +196,45 @@ static void flush(lv_display_t *disp, const lv_area_t *area, uint8_t *px)
     lv_display_flush_ready(disp);
 }
 
+/* Reads in a row that fail before a held press ends, as lost (it clicks nothing). */
+#define TOUCH_LOST_READS 3
+
 /* The AXS15231B's touch answers this 11-byte read command with 8 bytes:
- * gesture, point count, then X and Y in 12 bits each. */
+ * gesture, point count, then X and Y in 12 bits each. A gesture frame with
+ * a finger has the finger still on the glass: a held press stays at its
+ * last point, and it is no lift. A read that fails keeps a held press too
+ * (no click on what it holds), and TOUCH_LOST_READS of them in a row end it
+ * as lost. */
 static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
 {
-    (void)indev;
     static const uint8_t cmd[11] = { 0xB5, 0xAB, 0xA5, 0x5A, 0x00, 0x00, 0x00, 0x08 };
+    static bool down;
+    static lv_point_t point;
+    static int failed;
     uint8_t buf[8];
-    data->state = LV_INDEV_STATE_RELEASED;
     if (i2c_master_transmit(s_tp, cmd, sizeof(cmd), 20) != ESP_OK ||
-        i2c_master_receive(s_tp, buf, sizeof(buf), 20) != ESP_OK || buf[0] != 0 || buf[1] == 0) {
-        return;
+        i2c_master_receive(s_tp, buf, sizeof(buf), 20) != ESP_OK) {
+        muse_input_touch_unread();   /* not read: neither a lift nor a touch for pairing's order; the press stays */
+        if (down && ++failed >= TOUCH_LOST_READS) {
+            if (lv_indev_active() == indev) lv_indev_wait_release(indev);
+            down = false;
+        }
+    } else {
+        failed = 0;
+        if (buf[1] == 0) {
+            down = false;
+        } else if (buf[0] != 0) {
+            muse_input_touch_unread();   /* a gesture frame: a finger, but no point of it to read */
+        } else {
+            int x = (buf[2] & 0x0F) << 8 | buf[3];
+            int y = (buf[4] & 0x0F) << 8 | buf[5];
+            point.x = x < LCD_W ? x : LCD_W - 1;
+            point.y = y < LCD_H ? y : LCD_H - 1;
+            down = true;
+        }
     }
-    int x = (buf[2] & 0x0F) << 8 | buf[3];
-    int y = (buf[4] & 0x0F) << 8 | buf[5];
-    data->point.x = x < LCD_W ? x : LCD_W - 1;
-    data->point.y = y < LCD_H ? y : LCD_H - 1;
-    data->state = LV_INDEV_STATE_PRESSED;
+    data->point = point;
+    data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 
 static uint32_t tick_ms(void)

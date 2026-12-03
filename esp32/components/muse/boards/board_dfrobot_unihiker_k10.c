@@ -40,6 +40,7 @@
 #include "esp_timer.h"
 #include "freertos/idf_additions.h"
 #include "led_strip.h"
+#include "muse_adapter_draw.h"
 #include "muse_audio.h"
 #include "muse_board.h"
 #include "muse_lvgl_hold.h"   /* every pause bounded (muse_lvgl_hold.h) */
@@ -179,7 +180,9 @@ static lv_display_t *display_start(lv_indev_t **touch)
         .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE,
     };
     lv_display_t *display = esp_lv_adapter_register_display(&disp);
-    if (!display || esp_lv_adapter_start() != ESP_OK) return NULL;
+    const esp_lv_adapter_draw_bitmap_callbacks_t draw = { .custom_draw_bitmap = muse_adapter_draw_bitmap };
+    if (!display || esp_lv_adapter_set_draw_bitmap_callbacks(display, &draw, NULL) != ESP_OK
+        || esp_lv_adapter_start() != ESP_OK) return NULL;
     ESP_LOGI(TAG, "ILI9341 ready: 240x320");
     return display;
 }

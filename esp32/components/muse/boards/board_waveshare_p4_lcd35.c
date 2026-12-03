@@ -34,6 +34,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#include "muse_adapter_draw.h"
 #include "muse_board.h"
 #include "muse_audio.h"
 #include "muse_lcd_touch_read.h"
@@ -141,9 +142,13 @@ static lv_display_t *display_start(lv_indev_t **touch)
         panel, io, BSP_LCD_H_RES, BSP_LCD_V_RES, ESP_LV_ADAPTER_ROTATE_0);
     s_panel = panel;
     lv_display_t *disp = esp_lv_adapter_register_display(&dc);
+    const esp_lv_adapter_draw_bitmap_callbacks_t draw = { .custom_draw_bitmap = muse_adapter_draw_bitmap };
+    if (!disp || esp_lv_adapter_set_draw_bitmap_callbacks(disp, &draw, NULL) != ESP_OK) {
+        return NULL;
+    }
     const bsp_touch_config_t tc = { 0 };
     esp_lcd_touch_handle_t tp;
-    if (!disp || bsp_touch_new(&tc, &tp) != ESP_OK) {
+    if (bsp_touch_new(&tc, &tp) != ESP_OK) {
         return NULL;
     }
     /* Poll it: the FT6336 holds INT low for a whole touch, so interrupt-driven
