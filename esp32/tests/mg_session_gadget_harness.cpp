@@ -1303,6 +1303,83 @@ static void test_extra() {
         client_send(vm_response(ie, 200, "{}", true));
         CHECK(e.status == 200 && e.end && e.body == "{}" && e.calls == 1);
         write(state_frame(mg_session_state_closed, 17));
+
+        // (f) A GET bound to its session (the avatar's look, noise_ctrl_req_open_bound_hdr): the phone ends the
+        // relay before its first reply byte with BLE up: it fails with that session, nothing is re-queued, no
+        // session is asked for because of it, and the reopen sends nothing of it. With no session it's refused.
+        static const char *const AVATAR = "/api/gadget/avatar";
+        // A session takes the avatar's look once its link.register is acknowledged, not at its open: before that
+        // it reads as none (mg_face_tick starts no look) and a bound request is refused.
+        write(state_frame(mg_session_state_open, 18));
+        client_send(vm_response(CTRL_STREAM_ID, 200, "", false));
+        settle();
+        req_log pre;
+        CHECK(link.active && req_session_live() == 0);   // noise_ctrl_session_live()
+        CHECK(noise_ctrl_req_open_bound_hdr(s_live_session.load(), true, "GET", AVATAR, nullptr, true, on_req, nullptr,
+                                            &pre) == 0);
+        acked = notes.size();
+        client_send(vm_control("{\"type\":\"res\",\"id\":\"reg-1\",\"result\":{\"status\":\"registered\"}}"));
+        settle();
+        uint32_t live18 = req_session_live();
+        CHECK(live18 != 0 && pre.calls == 0);
+        req_log f;
+        size_t m6 = notes.size();
+        int64_t iff = noise_ctrl_req_open_bound_hdr(live18, true, "GET", AVATAR, nullptr, true, on_req, nullptr, &f);
+        CHECK(iff);
+        settle();
+        CHECK(sent_again(m6, iff, AVATAR) && f.calls == 0);
+        size_t m7 = notes.size();
+        write(state_frame(mg_session_state_closed, 18));
+        CHECK(!link.active && f.calls == 1 && f.status == -1 && f.end);
+        CHECK(!uxQueueMessagesWaiting(s_req_q) && s_req_wait_opens == 0 && !s_req_wait_since);
+        req_log g;
+        CHECK(noise_ctrl_req_open_bound_hdr(live18, true, "GET", AVATAR, nullptr, true, on_req, nullptr, &g) == 0 &&
+              !g.calls);
+        s_now += 5 * 1000 * 1000;
+        settle();
+        CHECK(!has_open_request(m7, 1) && !uxQueueMessagesWaiting(s_req_q));
+        acked = reopen(19);
+        for (const auto &m : device_messages(m7)) CHECK(m.stream != iff);
+        CHECK(f.calls == 1 && g.calls == 0);
+        // A look checked on session 18 whose open comes after 19 replaced it: refused (never bound to 19).
+        req_log h;
+        uint32_t live19 = req_session_live();
+        CHECK(live19 != 0 && live19 != live18);
+        CHECK(noise_ctrl_req_open_bound_hdr(live18, true, "GET", AVATAR, nullptr, true, on_req, nullptr, &h) == 0);
+        // A bound GET in flight is no task: the session's idle close comes as if it weren't there (the earlier
+        // rows' user-action hold ended first, so nothing else holds the session).
+        bool was_always = always_task;
+        always_task = false;
+        for (int t = 0; t < NOISE_TASK_KINDS; t++) noise_ctrl_task_hold((noise_task_t)t, 0);
+        settle();
+        req_log k;
+        int64_t ik = noise_ctrl_req_open_bound_hdr(live19, true, "GET", AVATAR, nullptr, true, on_req, nullptr, &k);
+        CHECK(ik);
+        settle();
+        size_t m8 = notes.size();
+        s_now += (int64_t)(NOISE_CTRL_IDLE_CLOSE_MS + 1000) * 1000;
+        settle();
+        s_now += 1000 * 1000;
+        settle();
+        CHECK(has_open_request(m8, 0) && h.calls == 0);
+        write(state_frame(mg_session_state_closed, 19));
+        CHECK(k.calls == 1 && k.status == -1 && k.end);
+        always_task = was_always;
+        // A bound request and an unbound one both still queued when the session ends: only the bound one goes
+        // (failed); the unbound one waits, in place, and goes on the next session (nothing allocated to sort them).
+        acked = reopen(20);
+        uint32_t live20 = req_session_live();
+        req_log bq, uq;
+        int64_t ib2 = noise_ctrl_req_open_bound_hdr(live20, true, "GET", AVATAR, nullptr, true, on_req, nullptr, &bq);
+        int64_t iu = noise_ctrl_req_open("GET", HIST, nullptr, true, on_req, &uq);
+        CHECK(ib2 && iu && uxQueueMessagesWaiting(s_req_q) == 2);
+        write(state_frame(mg_session_state_closed, 20));
+        CHECK(bq.calls == 1 && bq.status == -1 && uq.calls == 0 && uxQueueMessagesWaiting(s_req_q) == 1);
+        acked = reopen(21);
+        CHECK(sent_again(acked, iu, HIST) && uq.calls == 0);
+        client_send(vm_response(iu, 200, "ok", true));
+        CHECK(uq.status == 200 && uq.calls == 1);
+        write(state_frame(mg_session_state_closed, 21));
     }
 
     // ...but never while one is open.
