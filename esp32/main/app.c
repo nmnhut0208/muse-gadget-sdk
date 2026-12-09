@@ -1579,6 +1579,7 @@ static bool complete_setup_and_stop_ble(const char *reason, uint32_t session_gen
 #define PAIR_THEN_RESTART CONFIG_MUSE_ENABLED
 
 static char *load_token_unlocked(const char *key) {
+    if (config_credentials_withheld()) return NULL;   // a pair boot left unused (config_store.h)
     char *buf = calloc(1, TOKEN_BUF_BYTES);
     if (!buf) return NULL;
     pair_lock_take();   // never in the middle of a pair being replaced
@@ -5833,6 +5834,15 @@ void app_run(void) {
             provisioned = config_is_provisioned();
         }
     }
+    // A gadget this boot leaves unset uses no token still in NVS: a Wi-Fi setup's staged pair whose mark can't be read
+    // (it may be staged, or a pair from older firmware; the next boot reads the mark again) or that couldn't be
+    // dropped, or a pair whose setup marker wouldn't write. Nothing connects with it until the restart, and its
+    // endpoints stay for the next boot to decide; a setup on this boot stores its own pair (config_store.h).
+    if (!setup_complete && config_is_provisioned()) {
+        ESP_LOGW(TAG, "device tokens without a finished setup at boot; unused until the next boot");
+        config_withhold_credentials();
+        provisioned = false;
+    }
     boot_finish_late(setup_complete);
 
     // Restore endpoints only after saved setup has been validated or repaired.
@@ -5844,7 +5854,7 @@ void app_run(void) {
         if (config_get_str("noise_host", url_buf, sizeof(url_buf)) && url_buf[0]) {
             noise_ctrl_set_host(url_buf);
         }
-    } else {
+    } else if (!config_credentials_withheld()) {   // withheld, they go or stay with the pair at the next boot
         config_erase_key("api_url");
         config_erase_key("api_url_v2");
         config_erase_key("noise_host");

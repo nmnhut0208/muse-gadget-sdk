@@ -107,10 +107,14 @@ bool config_get_node_id(char *out, size_t size);
 bool config_get_proof_key_hex(char *out, size_t size);
 
 // Pairing convenience: removes tokens (and the token proof key), vm_url,
-// username, account-specific endpoint overrides.
+// username, account-specific endpoint overrides, and, on a set-up gadget,
+// the avatar face (an unset one's was set by hand, and stays).
 // WiFi credentials, the device key and its VM binding, and any device-level
 // keys are preserved: a refused refresh token is an unauthenticated server
-// signal and must not erase the device key.
+// signal and must not erase the device key. A Wi-Fi setup staged and never
+// committed (SETUP_STAGED_KEY without the setup marker) is the exception: its
+// binding goes. False, with nothing erased, when the setup marker (or, unset,
+// the staged mark) can't be read.
 bool config_clear_pairing(void);
 
 /* NVS too full for an owner reset's records (its intent here, the owner data
@@ -184,6 +188,13 @@ config_device_key_state_t config_get_device_key_text(char *key_b64, size_t key_c
                                                      char *vm_kind, size_t vm_kind_cap);
 
 bool config_is_provisioned(void);
+/* Tokens in NVS a boot left the gadget unset with (a Wi-Fi setup's staged ones
+ * it couldn't drop, or whose mark it couldn't read, a pair it couldn't mark set
+ * up): until a setup stores its own pair, config_is_provisioned() and
+ * config_get_token_pair() read none and config_set_up_or_unreadable() reads set
+ * up. Until the restart; the next boot decides again. */
+void config_withhold_credentials(void);
+bool config_credentials_withheld(void);
 bool config_setup_complete(void);
 /* Set up, or its marker can't be read (any NVS error but "not found"): who
  * fails closed asks this, so an unreadable marker never reads as unset. */

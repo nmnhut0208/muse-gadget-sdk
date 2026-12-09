@@ -1443,8 +1443,9 @@ static void first_setup_never_keeps_a_hand_set_account(void) {
     CHECK(has("hand_token") && s_first_setup_forgets == 0, "update: a setup that stopped forgot the hand-set account");
 
     // Power lost once the tokens are stored, before the commit: staged, so boot drops them and keeps what was set by
-    // hand, never promoting them to a pair from older firmware beside it.
+    // hand (the face picked by hand too), never promoting them to a pair from older firmware beside it.
     unset_device_with_a_hand_set_account();
+    nvs_put("pick", "2");   // mg_face's pick, set by hand
     s_cut_after_tokens = true;
     if (!setjmp(s_power_cut)) {
         provision(NULL);
@@ -1456,16 +1457,46 @@ static void first_setup_never_keeps_a_hand_set_account(void) {
     boot();
     CHECK(!s_boot_setup_complete && !has("access_token") && !has(SETUP_STAGED_KEY), "cut: boot took a staged setup");
     CHECK(has("hand_token") && s_first_setup_forgets == 0, "cut: the hand-set account went with no setup");
+    CHECK(has("pick"), "cut: the face picked by hand went with no setup");
+
+    // The same cut, its staged mark unreadable at the next boot: neither taken nor dropped (it may be a pair from
+    // older firmware), and its tokens unused until a boot reads the mark: nothing connects with them, and their
+    // endpoints stay for that boot.
+    unset_device_with_a_hand_set_account();
+    nvs_put("pick", "2");
+    s_cut_after_tokens = true;
+    if (!setjmp(s_power_cut)) {
+        provision(NULL);
+        CHECK(false, "no cut");
+    }
+    s_cut_after_tokens = false;
+    s_in_provision = false;
+    s_read_fails = SETUP_STAGED_KEY;
+    boot();
+    s_read_fails = NULL;
+    CHECK(!s_boot_setup_complete && has("access_token") && has("noise_host"),
+          "unreadable mark: a staged setup taken or dropped, or its endpoints lost");
+    CHECK(!s_boot_provisioned && !config_is_provisioned() && config_set_up_or_unreadable(),
+          "unreadable mark: its tokens read as usable");
+    reset_counters();
+    app_tick();
+    CHECK(s_fetches == 0 && s_refreshes == 0 && s_connects == 0, "unreadable mark: a session on staged tokens");
+    boot();
+    CHECK(!s_boot_setup_complete && !has("access_token") && !has(SETUP_STAGED_KEY),
+          "the mark read: boot took a staged setup");
+    CHECK(has("hand_token") && has("pick") && s_first_setup_forgets == 0, "the mark read: what was set by hand went");
 
 #if !PAIR_THEN_RESTART
     // The VM check fails (no VM it can use, Muse refusing the tokens, a captive portal): nothing was set up, so nothing
     // set by hand goes.
     unset_device_with_a_hand_set_account();
+    nvs_put("pick", "2");
     s_fetch_vm_count = 0;   // the account lists no VM it can use
     provision(NULL);
     s_fetch_vm_count = 1;
     CHECK(s_auth_oks == 0 && !has("setup_complete") && !has("access_token"), "VM refused: setup stored");
     CHECK(has("hand_token") && s_first_setup_forgets == 0, "VM refused: the hand-set account went");
+    CHECK(has("pick"), "VM refused: the face picked by hand went");
 
     // A pair from older firmware (tokens and Wi-Fi, no marker) whose staged mark can't be read: neither promoted (it
     // may be staged) nor cleared (it may be that pair); the next boot that reads the mark takes it. Such a pair has no
@@ -1475,26 +1506,33 @@ static void first_setup_never_keeps_a_hand_set_account(void) {
     nvs_put("refresh_token", "refresh-old");
     nvs_put("ssid", "home");
     nvs_put("password", "wifi-secret");
+    nvs_put("api_url_v2", "https://api.example");
+    nvs_put("noise_host", "noise.example");
     s_unstored_usable = true;
     s_read_fails = SETUP_STAGED_KEY;
     boot();
     s_read_fails = NULL;
     CHECK(!s_boot_setup_complete && has("access_token") && !has("setup_complete"),
           "an unreadable staged mark promoted or cleared a pair");
+    CHECK(!s_boot_provisioned && !config_is_provisioned(), "a pair an unreadable staged mark left undecided was used");
+    CHECK(has("api_url_v2") && has("noise_host"), "a pair an unreadable staged mark left undecided lost its endpoints");
     boot();
     s_unstored_usable = false;
     CHECK(s_boot_setup_complete && has("access_token"), "a pair from older firmware not taken once the mark reads");
+    CHECK(s_boot_provisioned && !strcmp(s_noise_host, "noise.example"),
+          "a pair from older firmware taken without its endpoints");
 
     // Muse calls the staged token dead (a 401 on its refresh): still nobody set up, so nothing set by hand goes, and
     // no owner wipe runs for it.
     unset_device_with_a_hand_set_account();
+    nvs_put("pick", "2");
     s_fetch_rc = VM_API_ERR_AUTH;
     s_refresh_rc = VM_API_ERR_REVOKED;
     provision(NULL);
     s_fetch_rc = s_refresh_rc = 0;
     CHECK(s_auth_oks == 0 && !has("setup_complete") && !has("access_token") && !has(SETUP_STAGED_KEY),
           "revoked staged token: setup stored");
-    CHECK(has("hand_token") && s_owner_wipes == 0, "revoked staged token: what was set by hand went");
+    CHECK(has("hand_token") && has("pick") && s_owner_wipes == 0, "revoked staged token: what was set by hand went");
 #endif
 
     // The hand-set account can't be erased: the setup fails before storing its tokens, its Wi-Fi put back.

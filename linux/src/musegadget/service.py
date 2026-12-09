@@ -244,6 +244,7 @@ class Service:
         if not muse_api.vm_session_id(vm):
             log.warning("the VM chosen has no id a session can name; trying again later")
             return Outcome.CLOSED, 0.0
+        owner = config.pairing_owner(pairing)
         session = LinkSession(
             noise_host=server_hosts.noise_host(pairing.get("noise_host")),
             vm_id=muse_api.vm_session_id(vm),
@@ -251,10 +252,12 @@ class Service:
             device=self.describe(),
             run_command=self.run_command,
             invoke_slots=self._invoke_slots,
+            # Nothing goes on it once its pairing is removed or replaced, even a send that was waiting for the lock.
+            send_guard=lambda: self._pairing_is(owner),
         )
         log.info("connecting to %s", vm["vm_name"] or vm["vm_id"])
         started = time.monotonic()
-        self._owner = config.pairing_owner(pairing)
+        self._owner = owner
         self._owner_gone = False
         self._current = session
         stop = asyncio.Event()
@@ -278,8 +281,13 @@ class Service:
 
     def _owner_unchanged(self) -> bool:
         """Whether the pairing saved is still the one the session runs with (a token rotation keeps its owner)."""
+        return self._pairing_is(self._owner)
+
+    @staticmethod
+    def _pairing_is(owner: object) -> bool:
+        """Whether the pairing saved is still that owner's (config.pairing_owner())."""
         try:
-            return config.pairing_owner(config.load_json(config.PAIRING_FILE)) == self._owner
+            return config.pairing_owner(config.load_json(config.PAIRING_FILE)) == owner
         except OSError:
             return False   # can't tell: as if gone, never routed to an owner who may be
 

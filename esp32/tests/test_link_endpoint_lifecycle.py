@@ -141,7 +141,11 @@ static bool config_get_str(const char *key, char *value, size_t cap) {
     return stored[index][0] != '\0';
 }
 static bool config_setup_complete(void) { checked_setup = true; return complete; }
-static bool config_is_provisioned(void) { return provisioned; }
+/* Tokens a boot leaves the gadget unset with go unused until the next boot (config_store.h). */
+static bool withheld;
+static void config_withhold_credentials(void) { withheld = true; }
+static bool config_credentials_withheld(void) { return withheld; }
+static bool config_is_provisioned(void) { return provisioned && !withheld; }
 static bool config_mark_setup_complete(void) { complete = true; return true; }
 static bool skipped;   /* a gadget's token-only setup: Wi-Fi skipped */
 static bool config_wifi_skipped(void) { return skipped; }
@@ -245,6 +249,7 @@ static bool apply_endpoints(const char *api_url, const char *noise_host) {
     return apply_endpoints_v2(NULL, api_url, noise_host);
 }
 static void boot_endpoints(void) {
+    withheld = false;   /* each boot decides for itself (config_resume_owner_reset()) */
     booting = true;
     @BOOT@
     booting = false;

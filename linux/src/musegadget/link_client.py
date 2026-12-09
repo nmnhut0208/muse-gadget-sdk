@@ -229,9 +229,13 @@ class LinkSession:
         invoke_slots: asyncio.Semaphore | None = None,
         app_id: str | None = None,
         register_device: bool = True,
+        send_guard: Callable[[], bool] | None = None,
     ) -> None:
         self._url = noise_url(noise_host, vm_id, app_id)
         self._register_device = register_device
+        # Asked under the send lock, right before anything is encrypted: false, and nothing more goes on this session
+        # (Service: its pairing was removed or replaced while a send waited for the lock).
+        self._send_guard = send_guard
         self._transport_ready = asyncio.Event()
         self._token = vm_auth_token
         self._device = device
@@ -768,6 +772,8 @@ class LinkSession:
         async with self._send_lock:
             if self._closed:
                 raise ConnectionError("session closed")
+            if self._send_guard is not None and not self._send_guard():
+                raise ConnectionError("this session's pairing is gone; nothing more is sent on it")   # no nonce used
             if check is not None:
                 check()  # No nonce consumed: a stale stream need not fail the session.
             try:

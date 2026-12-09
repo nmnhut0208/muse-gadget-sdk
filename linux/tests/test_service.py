@@ -903,6 +903,7 @@ def test_a_pairing_removed_or_replaced_ends_the_session_and_routing_at_once(tmp_
     class LocalSession:
         def __init__(self, **kwargs):
             self.vm_id = kwargs["vm_id"]
+            self.send_guard = kwargs.get("send_guard")
             self.registered_at = time.monotonic()
             self.registered = asyncio.Event()
             self.muse_name = None
@@ -936,17 +937,20 @@ def test_a_pairing_removed_or_replaced_ends_the_session_and_routing_at_once(tmp_
         task = asyncio.create_task(daemon.run())
         await until(lambda: daemon._routable() is not None)
         first = daemon._current
+        assert first.send_guard()
         # A rotation: new tokens, the same owner. The session stays.
         rotated = {**config.load_json(config.PAIRING_FILE), "access_token": "synthetic-1b", "refresh_token": "r-1b"}
         config.save_json(config.PAIRING_FILE, rotated)
         await asyncio.sleep(0.05)
-        assert daemon._routable() is first and not first.ended
+        assert daemon._routable() is first and not first.ended and first.send_guard()
         config.forget_owner()
         assert daemon._routable() is None   # at once, before the session has noticed
+        assert not first.send_guard()   # and nothing more is sent on it, a send waiting for its lock included
         await until(lambda: first.ended)
         config.save_pairing(_owner_record(2))
         await until(lambda: daemon._routable() is not None and daemon._current is not first)
         assert daemon._current.vm_id == "2"
+        assert daemon._current.send_guard() and not first.send_guard()   # the old session's stays shut
         assert not task.done()   # the service runs on
         daemon.stop()
         await asyncio.wait_for(task, 3)

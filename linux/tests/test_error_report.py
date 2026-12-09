@@ -240,18 +240,37 @@ def test_a_crash_after_an_owner_change_is_the_new_owners_to_hear_of(state):
     assert report and report["reason"] == "unhandled_exception" and report["consecutive_count"] == 1
 
 
-def test_a_run_starts_under_the_pairings_lock(state, monkeypatch):
-    # An owner change never lands between the run start's read and its save, which would bring a report back.
-    entered = []
+def test_every_read_and_save_of_the_record_holds_the_pairings_lock(state, monkeypatch):
+    # An owner change never lands between a read of the record and its save (a run's start and end, a crash, a report
+    # sent), which would bring the last owner's report or run back.
+    held = []
     real = config.owner_lock
 
     @contextlib.contextmanager
     def lock(directory=None):
         with real(directory):
-            entered.append(True)
-            yield
+            held.append(True)
+            try:
+                yield
+            finally:
+                held.pop()
     monkeypatch.setattr(config, "owner_lock", lock)
+    seen = []
+    load, save = error_report._load, error_report._save
+
+    def loading(*args):
+        seen.append(("load", bool(held)))
+        return load(*args)
+
+    def saving(*args):
+        seen.append(("save", bool(held)))
+        return save(*args)
+    monkeypatch.setattr(error_report, "_load", loading)
+    monkeypatch.setattr(error_report, "_save", saving)
+    with pytest.raises(ValueError):
+        with error_report.watch_run("0.1.0"):
+            raise ValueError("a crash")
     with error_report.watch_run("0.1.0"):
         pass
-    assert entered
-
+    error_report.mark_sent()
+    assert len(seen) >= 6 and all(locked for _, locked in seen), seen

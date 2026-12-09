@@ -917,6 +917,24 @@ static void test_reprovision(void)
 	CHECK(status_is(app_recv_enc(), "error_storage"));
 	host_settings_fail_delete(0);
 	CHECK(mg_setup_store_complete() && holds_k_for(pv->access_token));
+	/* Credentials the store refuses whole (each token within its limit, the
+	 * document they'd make past MG_SESSION_MAX_CREDENTIALS): the setup fails
+	 * before anything of the last owner's goes. */
+	{
+		static char big[2400], ta[1101], tr[1101];
+
+		CHECK(settings_save_one("mg/cfg", "c", 1) == 0 && settings_save_one("mg/clk", "k", 1) == 0);
+		memset(ta, 'a', 1100);
+		memset(tr, 'r', 1100);
+		snprintf(big, sizeof(big),
+			 "{\"action\":\"provision_v2\",\"access_token\":\"%s\",\"refresh_token\":\"%s\","
+			 "\"token_type\":\"device\"}",
+			 ta, tr);
+		app_send_enc(big);
+		CHECK(status_is(app_recv_enc(), "error_storage"));
+		CHECK(host_settings_len("mg/cfg") == 1 && host_settings_len("mg/clk") == 1);
+		CHECK(mg_setup_store_complete() && holds_k_for(pv->access_token));
+	}
 	int owner_forgets = host_owner_forgets;
 	provision("access-two", "refresh-2");
 	CHECK(status_is(app_recv_enc(), "auth_ok"));

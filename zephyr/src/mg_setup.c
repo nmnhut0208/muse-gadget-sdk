@@ -1159,6 +1159,14 @@ static void handle_provision(const struct mg_json_obj *o)
 		provision_failed("error_storage", gen);
 		return;
 	}
+	/* Credentials the store won't take fail the setup before anything of the
+	 * last owner's goes: the owner who keeps the gadget keeps it whole. */
+	if (mg_setup_store_check(at->str, at->str_len, rt->str, rt->str_len, have_dk ? &key : NULL)) {
+		mg_psa_wipe(dk, sizeof(dk));
+		mg_psa_wipe(kid, sizeof(kid));
+		provision_failed("error_storage", gen);
+		return;
+	}
 	/* Another owner: what the last one left beside the setup goes first, so
 	 * no cut after the commit leaves it for the new one; one that can't go
 	 * fails the setup (the old owner keeps the gadget, without it). */

@@ -208,6 +208,9 @@ static bool s_nvs_encrypted = false;
 // until the durable intent has been completed (or verified absent at boot).
 static atomic_bool s_owner_reset_blocked;
 static atomic_bool s_owner_reset_reboot_required;
+// Tokens a boot left the gadget unset with (config_withhold_credentials()): no reader takes them until a setup stores
+// its own pair.
+static atomic_bool s_credentials_withheld;
 static atomic_uint s_config_writers;
 static const char *OWNER_RESET_KEY = "owner_reset";
 typedef enum {
@@ -314,6 +317,7 @@ bool config_set_token_pair(const char *access_token, const char *refresh_token, 
 }
 
 bool config_get_token_pair(char *access_token, size_t access_size, char *refresh_token, size_t refresh_size) {
+    if (atomic_load(&s_credentials_withheld)) return false;
     if (config_reprovision_open()) {
         // A journal is open (a re-setup, or a token update a failed write
         // couldn't roll back yet): the committed pair is the one kept aside.
@@ -392,6 +396,8 @@ bool config_set_str(const char *key, const char *value) {
     bool ok = !atomic_load(&s_owner_reset_blocked)
         && !atomic_load(&s_owner_reset_reboot_required) && write_str(key, value) == ESP_OK;
     atomic_fetch_sub(&s_config_writers, 1);
+    // Every pair writer stores the access token last: the pair there now is a setup's own, not the one withheld.
+    if (ok && !strcmp(key, "access_token")) atomic_store(&s_credentials_withheld, false);
     return ok;
 }
 
@@ -511,9 +517,19 @@ bool config_clear_pairing(void) {
     // A Wi-Fi setup's staged mark goes last, once all it staged is verified gone: a token left behind keeps it, so no
     // boot takes that token for a pair from older firmware.
     static const char *const staged[] = {SETUP_STAGED_KEY};
+    // The face goes with a set-up gadget's pairing. One never set up (no setup marker: a Wi-Fi setup staged and never
+    // committed, a half-written pair) leaves the face set by hand before it, which a setup's commit takes
+    // (config_erase_face()). A staged setup's device key binding goes with its tokens, once they're verified gone, and
+    // before its mark.
+    config_key_lookup_t marker = config_key_lookup(SETUP_COMPLETE_KEY);
+    config_key_lookup_t staged_mark = marker == CONFIG_KEY_NOT_FOUND ? config_key_lookup(SETUP_STAGED_KEY)
+                                                                     : CONFIG_KEY_NOT_FOUND;
+    bool set_up = marker == CONFIG_KEY_FOUND, staged_setup = staged_mark == CONFIG_KEY_FOUND;
     journal_change_begin();   // the journal's marker and copies go too
     journal_state_t journal = journal_state();
-    bool cleared = journal != JOURNAL_UNKNOWN;   // can't tell what it would retire: nothing goes
+    // Can't tell what it would retire, or whether the gadget was set up or staged: nothing goes.
+    bool cleared = journal != JOURNAL_UNKNOWN && marker != CONFIG_KEY_LOOKUP_ERROR
+                   && staged_mark != CONFIG_KEY_LOOKUP_ERROR;
     // Retiring a journal still open (a setup again cut short, its rollback not
     // finished): the committed binding is the kept-aside one, so it goes back
     // live first, and a clear that keeps the device key keeps that one, never
@@ -526,11 +542,12 @@ bool config_clear_pairing(void) {
     }
     cleared = cleared && clear_and_verify(first, sizeof(first) / sizeof(first[0]))
               && clear_and_verify(keys, sizeof(keys) / sizeof(keys[0]))
+              && (!staged_setup || clear_and_verify(DEVICE_KEY_KEYS, DEVICE_KEY_KEY_COUNT))
               && clear_and_verify(staged, 1);
     journal_change_end();
-    // The avatar face is the user's: it goes with the pairing, after
-    // the endpoints and credentials.
-    (void)config_erase_face();
+    // The avatar face is the user's: it goes with a set-up gadget's
+    // pairing, after the endpoints and credentials.
+    if (set_up) (void)config_erase_face();
     return cleared;
 }
 
@@ -611,6 +628,7 @@ static bool finish_owner_reset(owner_reset_t scope) {
 }
 
 bool config_resume_owner_reset(void) {
+    atomic_store(&s_credentials_withheld, false);   // each boot decides for itself whose tokens it uses (app.c)
     atomic_store(&s_owner_reset_blocked, true);
     owner_reset_t scope = read_owner_reset();
     if (scope == OWNER_RESET_ERROR) return false;
@@ -908,7 +926,7 @@ config_device_key_state_t config_get_device_key_text(char *key_b64, size_t key_c
 }
 
 bool config_is_provisioned(void) {
-    if (atomic_load(&s_owner_reset_blocked)) return false;
+    if (atomic_load(&s_owner_reset_blocked) || atomic_load(&s_credentials_withheld)) return false;
     nvs_handle_t h;
     if (nvs_open(NS, NVS_READONLY, &h) != ESP_OK) {
         return false;
@@ -939,6 +957,8 @@ bool config_setup_complete_or_unreadable(void) {
 }
 
 bool config_set_up_or_unreadable(void) {
+    // Tokens withheld are no proof the gadget is unset either: a boot couldn't tell whose they are.
+    if (atomic_load(&s_credentials_withheld)) return true;
     if (config_setup_complete_or_unreadable() || config_is_provisioned()) return true;
     // A device token that's there but can't be read is no proof the gadget is unset.
     return config_key_lookup("access_token") == CONFIG_KEY_LOOKUP_ERROR
@@ -961,6 +981,14 @@ bool config_mark_wifi_skipped(void) {
 
 bool config_mark_setup_staged(void) {
     return config_set_str(SETUP_STAGED_KEY, "1");
+}
+
+void config_withhold_credentials(void) {
+    atomic_store(&s_credentials_withheld, true);
+}
+
+bool config_credentials_withheld(void) {
+    return atomic_load(&s_credentials_withheld);
 }
 
 bool config_setup_staged_or_unreadable(void) {

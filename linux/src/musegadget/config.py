@@ -154,13 +154,28 @@ def save_json(name: str, data: dict, directory: Path | None = None) -> None:
     directory = directory or state_dir()
     _make_dir(directory)
     path = directory / name
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = _tmp_path(path)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+
+
+def _tmp_path(path: Path) -> Path:
+    """Where save_json() writes a file before it takes the file's place: a cut in between leaves it there."""
+    return path.with_suffix(path.suffix + ".tmp")
+
+
+def _drop_pairing_copies(directory: Path) -> None:
+    """The copies of a pairing a cut left mid-write (save_json()), the new pairing's and the saved one's: in a
+    directory this package didn't make, which no sweep empties, they'd keep the tokens."""
+    for name in (_NEXT_PAIRING_FILE, PAIRING_FILE):
+        try:
+            _tmp_path(directory / name).unlink()
+        except FileNotFoundError:
+            pass
 
 
 def _make_dir(directory: Path) -> None:
@@ -211,6 +226,7 @@ def forget_owner(directory: Path | None = None, *, pairing: dict | None = None) 
         else:
             _drop_pending_report(directory)
             delete_json(_NEXT_PAIRING_FILE, directory)   # a new pairing a cut stopped writing
+            _drop_pairing_copies(directory)
             delete_json(PAIRING_FILE, directory)
     return True
 
@@ -239,6 +255,7 @@ def save_pairing(record: dict, directory: Path | None = None) -> None:
             _forget_owner_locked(directory, keep_pairing=True)
         else:
             _drop_pending_report(directory)
+            _drop_pairing_copies(directory)   # the earlier owner's
         os.replace(directory / _NEXT_PAIRING_FILE, directory / PAIRING_FILE)
 
 

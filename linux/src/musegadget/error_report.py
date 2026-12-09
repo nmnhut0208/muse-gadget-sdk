@@ -89,9 +89,10 @@ def pending_message(directory: Path | None = None) -> dict | None:
 
 
 def mark_sent(directory: Path | None = None) -> None:
-    saved = _load(directory)
-    if saved.pop("pending", None) is not None:
-        _save(saved, directory)
+    with _record_lock(directory):
+        saved = _load(directory)
+        if saved.pop("pending", None) is not None:
+            _save(saved, directory)
 
 
 def run_alive(run: object) -> bool:
@@ -105,20 +106,27 @@ def run_alive(run: object) -> bool:
             and (pid == os.getpid() or _is_running(pid)))
 
 
-def _begin_run(version: str, directory: Path | None) -> None:
-    # Under the pairing's lock: an owner change (config.forget_owner(), save_pairing()) never lands between the read
-    # below and its save, which would bring the last owner's report back. No lock to be had (a state directory that
-    # can't be made): the run goes on without it, as it does without its record.
+@contextlib.contextmanager
+def _record_lock(directory: Path | None):
+    """The pairing's lock, held across every read of the record and its save: an owner change (config.forget_owner(),
+    save_pairing()) never lands between the two, which would bring the last owner's report or run back. No lock to be
+    had (a state directory that can't be made): the record is read and saved without it, as the run goes on without
+    its record."""
     try:
         lock = config.owner_lock(directory)
         lock.__enter__()
     except OSError:
-        _begin_run_locked(version, directory)
+        yield
         return
     try:
-        _begin_run_locked(version, directory)
+        yield
     finally:
         lock.__exit__(None, None, None)
+
+
+def _begin_run(version: str, directory: Path | None) -> None:
+    with _record_lock(directory):
+        _begin_run_locked(version, directory)
 
 
 def _begin_run_locked(version: str, directory: Path | None) -> None:
@@ -173,6 +181,11 @@ def _how_it_ended(run: object) -> str | None:
 
 
 def _record_exception(exc: Exception, directory: Path | None) -> None:
+    with _record_lock(directory):
+        _record_exception_locked(exc, directory)
+
+
+def _record_exception_locked(exc: Exception, directory: Path | None) -> None:
     saved = _load(directory)
     run = saved.get("run")
     if not isinstance(run, dict):
@@ -191,6 +204,11 @@ def _record_exception(exc: Exception, directory: Path | None) -> None:
 
 
 def _end_run(directory: Path | None) -> None:
+    with _record_lock(directory):
+        _end_run_locked(directory)
+
+
+def _end_run_locked(directory: Path | None) -> None:
     saved = _load(directory)
     if saved.pop("run", None) is None:
         return

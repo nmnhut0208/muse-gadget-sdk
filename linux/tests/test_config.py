@@ -226,3 +226,20 @@ def test_unpairing_a_directory_this_package_didnt_make_takes_a_pairing_cut_short
     assert not (tmp_path / ".pairing.next").exists() and not (tmp_path / config.PAIRING_FILE).exists()
     assert (tmp_path / "project.json").exists()
 
+
+@pytest.mark.parametrize("change", ["unpair", "pair"])
+def test_a_pairing_a_cut_left_mid_write_goes_from_a_directory_this_package_didnt_make(tmp_path, change):
+    # Stopped between writing a pairing's copy and putting it in place (a new pairing's, a token rotation's), the copy
+    # holds tokens: an unpair takes it, and a new pairing takes the earlier owner's.
+    (tmp_path / "project.json").write_text("{}")
+    config.save_json(config.PAIRING_FILE, {"access_token": "a", "refresh_token": "r"}, tmp_path)
+    for name in (".pairing.next.tmp", config.PAIRING_FILE + ".tmp"):
+        (tmp_path / name).write_text('{"access_token": "cut", "refresh_token": "cut"}')
+    if change == "unpair":
+        config.forget_owner(tmp_path)
+    else:
+        config.save_pairing({"access_token": "b", "refresh_token": "s"}, tmp_path)
+    left = sorted(p.name for p in tmp_path.iterdir())
+    assert not any(name.endswith(".tmp") for name in left), left
+    assert (tmp_path / "project.json").exists()
+
