@@ -86,6 +86,7 @@ static int s_other_takes_over_after = -1;   /* cancels after which another opera
 static bool s_cancel_seen_set;
 static atomic_int s_join_cancels;
 static atomic_bool s_boot_unpair_pending;   /* a boot's unpair that couldn't finish yet */
+static atomic_bool s_setup_reset_pending, s_unpair_pending, s_token_revoked_reset_pending;   /* resets queued */
 static atomic_bool s_background_join;
 static void wifi_mgr_cancel_join(void) {
     s_cancel_calls++;
@@ -324,6 +325,11 @@ int main(int argc, char **argv) {
         assert(run(-60, true, -60, true) == APP_WIFI_BUSY);
         assert(s_scans == 0 && s_connects == 0);
         break;
+    case 20:   /* an unpair queued again (it failed): nor while it waits */
+        atomic_store(&s_unpair_pending, true);
+        assert(run(-60, true, -60, true) == APP_WIFI_BUSY);
+        assert(s_scans == 0 && s_connects == 0);
+        break;
     default: return 2;
     }
     return 0;
@@ -419,6 +425,9 @@ class WifiRejoinShortcut(unittest.TestCase):
 
     def test_no_join_while_a_boot_unpair_is_still_to_finish(self):
         self.run_case(19)
+
+    def test_no_join_while_a_reset_is_queued(self):
+        self.run_case(20)
 
 
 if __name__ == "__main__":

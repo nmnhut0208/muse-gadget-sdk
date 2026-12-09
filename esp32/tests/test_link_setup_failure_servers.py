@@ -95,6 +95,8 @@ static void session_tokens_release(void) {
     releases++;
 }
 typedef enum { SETUP_RESET_UNPAIR, SETUP_RESET_KEEP_DEVICE_KEY, SETUP_RESET_FAILED_SETUP } setup_reset_scope_t;
+static int s_queued;   /* a failed unpair queued again, writes held */
+static void queue_failed_reset(setup_reset_scope_t scope) { assert(scope == SETUP_RESET_UNPAIR); s_queued++; }
 static bool wipe_fails;   /* the erase fails part-way */
 static bool setup_wipe_to_clean(setup_reset_scope_t scope) {
     /* A failed setup's clean-up keeps its network; one that leaves the gadget with no owner (its old setup not put
@@ -119,8 +121,9 @@ static bool forget_owner_live(bool keep_phone) { assert(wiped && !keep_phone); o
 static int restarts;
 static bool owner_data_restart_owed(void) { return owner_wipes > 0; }
 static void restart_after_setup_reset(void) { restarts++; }
-static bool s_unpair_took_part;   /* a fallback unpair that erased its tokens, then failed */
-static bool config_reset_restart_owed(void) { return s_unpair_took_part; }
+static bool s_unpair_took_part;   /* a fallback unpair whose record is stored, then failed */
+static bool config_owner_reset_recorded(void) { return s_unpair_took_part; }
+
 static void setup_window_lock_take(void) {}
 static void setup_window_lock_give(void) {}
 static bool link_pairing_session_is_current(uint32_t g) { (void)g; return true; }
@@ -151,7 +154,7 @@ static void new_setup_live(void) {
     noise_ctrl_set_host(stored_noise);
     disconnects = releases = 0;
     rolled_back = wiped = rollback_fails = owner_wipe_before_erase = wipe_unrecorded = false;
-    owner_wipes = passcode_forgets = owner_links = restarts = 0;
+    owner_wipes = passcode_forgets = owner_links = restarts = s_queued = 0;
     join_failure = "wrong_password";
     sent_status = sent_reason = "";
 }
@@ -187,8 +190,9 @@ int main(void) {
         rollback_fails = wipe_unrecorded = true;
         setup_fail_for_session(stages[i], "auth_failed", reasons[i], 1);
         assert(!wiped && stored_api[0] && journal_open && passcode_forgets == 0 && owner_links == 0);
-        /* ...and one whose unpair took in part (its tokens gone) before a later step failed restarts (writes are held
-         * until then), while one that took nothing doesn't. */
+        assert(restarts == 0 && s_queued == 1);   /* writes held, the whole unpair queued for the app task */
+        /* ...and one whose unpair stored its record before a later step failed restarts (boot finishes it), while one
+         * with no record stored is queued again, never restarted. */
         new_setup_live();
         journal_open = true;
         rollback_fails = wipe_fails = s_unpair_took_part = true;
@@ -199,7 +203,7 @@ int main(void) {
         rollback_fails = wipe_fails = true;
         s_unpair_took_part = false;
         setup_fail_for_session(stages[i], "auth_failed", reasons[i], 1);
-        assert(restarts == 0);
+        assert(restarts == 0 && s_queued == 1);
         wipe_fails = false;
 #endif
         /* A first setup: wiped, and the defaults in RAM. */

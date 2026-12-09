@@ -209,10 +209,6 @@ static bool s_nvs_encrypted = false;
 static atomic_bool s_owner_reset_blocked;
 static atomic_bool s_owner_reset_reboot_required;
 static atomic_uint s_config_writers;
-// A reset's own erases under way (config_erase_key() notes what they remove), and whether a reset this boot made
-// durable progress: its record written, or a key it erased gone (config_reset_restart_owed()).
-static atomic_bool s_reset_erasing;
-static atomic_bool s_reset_took;
 
 static const char *OWNER_RESET_KEY = "owner_reset";
 typedef enum {
@@ -339,6 +335,26 @@ bool config_get_token_pair(char *access_token, size_t access_size, char *refresh
            && access_token[0] && refresh_token[0];
 }
 
+config_key_lookup_t config_get_refresh_token(char *out, size_t size) {
+    out[0] = '\0';
+    bool open = config_reprovision_open();
+    if (!open && config_key_lookup(TOKEN_UPDATE_KEY) != CONFIG_KEY_NOT_FOUND) {
+        // A token update a failed write left journalled (or one that can't be read): its pair is the committed one.
+        char *access = calloc(1, size);
+        bool read = access && config_get_token_pair(access, size, out, size);
+        if (access) {
+            for (volatile char *c = access; c < access + size; c++) *c = 0;
+            free(access);
+        }
+        return read ? CONFIG_KEY_FOUND : CONFIG_KEY_LOOKUP_ERROR;
+    }
+    // A journal open: the committed pair is the one kept aside.
+    const char *key = open ? "rp_rt" : "refresh_token";
+    config_key_lookup_t found = config_key_lookup(key);
+    if (found != CONFIG_KEY_FOUND) return found;
+    return config_get_str(key, out, size) && out[0] ? CONFIG_KEY_FOUND : CONFIG_KEY_LOOKUP_ERROR;
+}
+
 bool config_get_node_id(char *out, size_t size) {
     return config_get_str(config_reprovision_open() ? "rp_node" : "node_id", out, size) && out[0];
 }
@@ -414,7 +430,6 @@ bool config_erase_key(const char *key) {
     err = nvs_erase_key(h, key);
     if (err == ESP_OK) {
         err = nvs_commit(h);
-        if (err == ESP_OK && atomic_load(&s_reset_erasing)) atomic_store(&s_reset_took, true);   // it was there
     }
     nvs_close(h);
     if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
@@ -585,12 +600,9 @@ bool config_unpair(void) {
     // The marker goes last, and only once both are verifiably gone: boot treats
     // tokens and Wi-Fi without the marker as a legacy pair and marks it complete
     // again, which would undo a half-finished unpair.
-    bool was = atomic_exchange(&s_reset_erasing, true);   // what it erases is a reset's progress
-    bool ok = config_clear_pairing()
+    return config_clear_pairing()
         && clear_and_verify(WIFI_KEYS, WIFI_KEY_COUNT)
         && config_clear_setup_complete();
-    atomic_store(&s_reset_erasing, was);
-    return ok;
 }
 
 bool config_store_owns(const char *key) {
@@ -619,19 +631,18 @@ static bool finish_owner_reset(owner_reset_t scope) {
     // The intent is already durable. An older writer may still be inside NVS;
     // leave the intent for retry/boot instead of racing its eventual commit.
     if (atomic_load(&s_config_writers) != 0) return false;
-    bool was = atomic_exchange(&s_reset_erasing, true);   // what it erases is a reset's progress
     const char *intent_keys[] = {OWNER_RESET_KEY};
     // No part of the binding may disappear until ALL credential state is
     // durably gone and read back absent. Each phase is repeatable after a cut.
     // Keep the scope marker until Wi-Fi (but a failed setup's) and the binding are gone. The setup marker goes after
     // the pairing and Wi-Fi (as config_unpair() erases it last).
-    bool cleared = config_clear_pairing()
-        && (scope != OWNER_RESET_FORGET_WIFI || clear_and_verify(WIFI_KEYS, WIFI_KEY_COUNT))
-        && config_clear_setup_complete()
-        && clear_and_verify(DEVICE_KEY_KEYS, DEVICE_KEY_KEY_COUNT)
-        && clear_and_verify(intent_keys, 1);
-    atomic_store(&s_reset_erasing, was);
-    if (!cleared) return false;
+    if (!config_clear_pairing()
+        || (scope == OWNER_RESET_FORGET_WIFI && !clear_and_verify(WIFI_KEYS, WIFI_KEY_COUNT))
+        || !config_clear_setup_complete()
+        || !clear_and_verify(DEVICE_KEY_KEYS, DEVICE_KEY_KEY_COUNT)
+        || !clear_and_verify(intent_keys, 1)) {
+        return false;
+    }
     // Full reset callers reboot. Until then, even queued Wi-Fi/keeper writes
     // that start after cleanup must not recreate the forgotten networks.
     if (scope == OWNER_RESET_FORGET_WIFI) {
@@ -652,16 +663,12 @@ bool config_writers_active(void) {
     return atomic_load(&s_config_writers) != 0;
 }
 
-bool config_writes_held(void) {
-    return atomic_load(&s_owner_reset_reboot_required) || atomic_load(&s_owner_reset_blocked);
-}
-
 void config_hold_writes_until_restart(void) {
     atomic_store(&s_owner_reset_reboot_required, true);
 }
 
-bool config_reset_restart_owed(void) {
-    return atomic_load(&s_reset_took);
+bool config_owner_reset_recorded(void) {
+    return read_owner_reset() == OWNER_RESET_FORGET_WIFI;   // any record (boot finishes each as an unpair)
 }
 
 bool config_resume_owner_reset(void) {
@@ -676,7 +683,6 @@ bool config_resume_owner_reset_forgetting(bool (*forget_wifi_copies)(void)) {
     if (scope == OWNER_RESET_FORGET_WIFI && forget_wifi_copies && !forget_wifi_copies()) return false;
     if (scope != OWNER_RESET_NONE && !finish_owner_reset(scope)) return false;
     s_written_scope = OWNER_RESET_NONE;
-    atomic_store(&s_reset_took, false);   // a boot's own: nothing of an earlier reset left to finish
     // Boot calls this before starting any writers, so a completed full reset
     // may now admit a new setup. Runtime reset callers must not use this escape.
     atomic_store(&s_owner_reset_reboot_required, false);
@@ -719,10 +725,7 @@ static bool begin_owner_reset(owner_reset_t requested) {
     if (err == ESP_ERR_NVS_NOT_ENOUGH_SPACE && config_make_room_for_reset(scope == OWNER_RESET_FORGET_WIFI)) {
         err = write_str(OWNER_RESET_KEY, value);   // still no room: no reset, and nothing it guards has gone
     }
-    if (err == ESP_OK) {
-        s_written_scope = scope;   // written, whether or not it reads back now
-        atomic_store(&s_reset_took, true);   // a record boot finishes
-    }
+    if (err == ESP_OK) s_written_scope = scope;   // written, whether or not it reads back now
     char stored[16];
     if (err != ESP_OK || read_owner_reset_into(stored, sizeof(stored)) == OWNER_RESET_ERROR || strcmp(stored, value) != 0) {
         return false;

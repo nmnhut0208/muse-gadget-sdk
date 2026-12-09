@@ -94,6 +94,10 @@ uint64_t config_get_token_expires(void);
 // finishes one such a build left, and this reads it while NVS refuses.)
 // False if there's no pair (or it doesn't fit).
 bool config_get_token_pair(char *access_token, size_t access_size, char *refresh_token, size_t refresh_size);
+// The committed refresh token alone (the one kept aside while a journal is
+// open), whether or not its access token is still there: FOUND (in out),
+// NOT_FOUND, or LOOKUP_ERROR when it can't be read.
+config_key_lookup_t config_get_refresh_token(char *out, size_t size);
 // The node id stored with that pair (and K, on a gadget) by setup
 // (identity.h), the same way: while the journal is open, the committed
 // setup's, kept aside, never the one a setup in progress wrote (the
@@ -147,18 +151,14 @@ bool config_clear_failed_setup(void);
 bool config_unpair_until_restart(void);
 // A config write is under way (admitted before a hold, not yet done).
 bool config_writers_active(void);
-// Config writes are held (an owner reset under way or failed, or one that
-// waits for its restart): only a restart reopens them.
-bool config_writes_held(void);
 // Hold config writes until a restart, as config_unpair_until_restart() does,
 // with nothing erased yet.
 void config_hold_writes_until_restart(void);
-// A reset that failed owes the restart its held writes need: one this boot
-// made durable progress (its record written, which boot finishes, or a key
-// its erase removed), as the store recorded it, never inferred from what's
-// left. False: nothing of it took; the caller tries again. The one rule every
-// reset path that can fail part-way restarts by.
-bool config_reset_restart_owed(void);
+// An owner reset's record is durably stored, so boot finishes it. The one
+// rule every reset that fails part-way restarts by: a restart only for a
+// stored record or a finished reset; anything else keeps writes held and
+// queues the whole reset again (its record first, then the erase).
+bool config_owner_reset_recorded(void);
 
 // Resume an interrupted owner reset as an unpair (every record: Wi-Fi too). Call immediately
 // after config_store_init(), before WiFi, identity or any credential consumer.

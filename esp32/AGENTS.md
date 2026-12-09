@@ -723,7 +723,10 @@ keeps failing never restarts: the app task tries it again): Link's networks
 (names, passwords, the other known ones, a Wi-Fi trial's records), the Wi-Fi
 driver's and Muse's own copies, and the live connection, which drops with no
 reconnect before the restart (`tests/test_link_token_refusal.py`,
-`tests/test_link_config_store.py`). A boot that finds any reset's record left
+`tests/test_link_config_store.py`). A reset that fails restarts only once its
+record is stored (boot finishes it); otherwise writes stay held, no saved
+network is joined, and the whole reset is queued again on the app task, never
+guessed at from what's left. A boot that finds any reset's record left
 (this firmware's or an older one's) finishes it as an unpair, the Wi-Fi
 driver's and Muse's copies first, while the record is still there. Setting the
 gadget up again isn't an unpair: the network the setup brings, a failed setup's
