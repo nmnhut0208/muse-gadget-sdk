@@ -138,6 +138,11 @@ bool config_unpair(void);
 // their operation gate/auth lock.
 bool config_clear_failed_setup(void);
 
+// No config write until the restart: an unpair that will restart (a revoked
+// token's) keeps a network saved meanwhile from coming back, as a reset that
+// forgets Wi-Fi does. Reads and erases go on.
+void config_freeze_until_restart(void);
+
 // Resume an interrupted owner reset with its original scope. Call immediately
 // after config_store_init(), before WiFi, identity or any credential consumer.
 // Boot only: runtime callers must not reopen writes with this function.

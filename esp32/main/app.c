@@ -232,8 +232,8 @@ static int64_t s_last_periodic_token_refresh_us = 0;
 static int64_t s_vm_auth_refresh_interval_us = VM_AUTH_REFRESH_RETRY_INTERVAL_US;
 static uint8_t s_vm_auth_refusals = 0;
 static bool s_vm_auth_refresh_pending = false;
-// Deferred to the app task: a factory reset forgets Wi-Fi, an unpair keeps it,
-// and a revoked device token unpairs but keeps the device key.
+// Deferred to the app task: a factory reset and an unpair forget Wi-Fi with the
+// pairing, and a revoked device token unpairs but keeps the device key.
 static atomic_bool s_setup_reset_pending = ATOMIC_VAR_INIT(false);
 static atomic_bool s_unpair_pending = ATOMIC_VAR_INIT(false);
 // Bumped whenever the pairing changes hands (passcode_forget): a Forget
@@ -1343,9 +1343,12 @@ static void setup_fail_for_session(const char *stage, const char *status, const 
     // A re-setup whose old setup couldn't be put back leaves the gadget with no owner: the last one's things go as
     // at any unpair, the wipe recorded before the pairing's erase (reset_setup_with_gate_held()). A first setup's
     // failure had no owner to forget.
-    bool forgot = !resetup || restored || owner_data_forget_making_room(stage, false, false);
+    // That's an unpair: their networks go too (the ones from before the setup aren't put back). Any other failure
+    // keeps the networks the setup rules leave (SETUP_RESET_FAILED_SETUP).
+    bool unowned = resetup && !restored;
+    bool forgot = !unowned || owner_data_forget_making_room(stage, true, false);
     // Not recorded: the pairing stays, the journal still open for the next boot's recovery (a storage error).
-    bool cleared = restored || (forgot && setup_wipe_to_clean(SETUP_RESET_FAILED_SETUP));
+    bool cleared = restored || (forgot && setup_wipe_to_clean(unowned ? SETUP_RESET_UNPAIR : SETUP_RESET_FAILED_SETUP));
     if (resetup && !restored && cleared) {
         forgot = passcode_forget(stage) && forgot;
         forgot = forget_owner_live(false) && forgot;
@@ -1693,9 +1696,14 @@ static void store_pairing_username_unlocked(const char *username) {
 // The token service refused a refresh or mint with a 401: the credential was
 // revoked, replaced by a newer pairing or already used, and will never work
 // again, so retrying it would only loop. Unpair, the saved Wi-Fi with it as
-// every unpair, keeping the device key (an unauthenticated signal). The caller
-// hands the rest of the unpair to the app task (defer_unpair_after_revocation()).
+// every unpair, keeping the device key (an unauthenticated signal), and no
+// config write (a network saved meanwhile) until the restart the deferred
+// unpair ends with. The caller hands the rest of the unpair to the app task
+// (defer_unpair_after_revocation()). A setup's own credentials refused while it
+// runs are its failure's to clean up: the networks follow the setup's rules
+// (the ones from before it come back), so only the pairing goes here.
 static void handle_device_token_revoked_unlocked(const char *context) {
+    bool in_setup = strcmp(s_setup_stage, "done") != 0;
     ESP_LOGW(TAG, "%s: device credentials revoked; unpairing", context);
     s_last_vm_auth_refresh_attempt_us = 0;
     s_last_vm_auth_refusal_us = 0;
@@ -1703,11 +1711,13 @@ static void handle_device_token_revoked_unlocked(const char *context) {
     s_vm_auth_refusals = 0;
     // Before the pairing's erase: the deferred unpair may not come before a restart. Not recorded: the pairing stays
     // for the deferred unpair, which asks again.
-    if (!owner_data_forget_making_room(context, true, true)) {
+    if (!owner_data_forget_making_room(context, !in_setup, true)) {
         ESP_LOGE(TAG, "%s: the owner data wipe wasn't recorded; the pairing stays for now", context);
-    } else if (!config_unpair()) {
+    } else if (in_setup ? !(config_clear_pairing() && config_clear_setup_complete()) : !config_unpair()) {
         ESP_LOGE(TAG, "%s: pairing credential deletion could not be verified",
                  context);
+    } else if (!in_setup) {
+        config_freeze_until_restart();
     }
 }
 
@@ -3557,8 +3567,10 @@ static cJSON *queue_ws_control(ws_control_action_t action, char *url) {
         error_report_discard();
 #endif
         if (!forget_owner_live(false)) {
-            operation_gate_give();
+            // The pairing and its networks are gone, writes held until a restart: restart all the same (the gate
+            // kept), so the device comes back unpaired and ready to be set up, and report the bonds.
             free_ws_control_args(args);
+            restart_after_setup_reset();
             return command_error("storage_error", "failed to clear the bonded phones");
         }
     }
@@ -5752,6 +5764,11 @@ void app_run(void) {
             setup_complete = !boot_forget_owner("an unpair cut short");
             break;
         case SETUP_BOOT_CLEAR_NO_WIFI:
+            if (config_key_lookup("ssid") == CONFIG_KEY_LOOKUP_ERROR) {
+                // A network that can't be read isn't one that's gone: the owner keeps the setup and its networks.
+                ESP_LOGW(TAG, "setup done but the saved wifi can't be read; keeping it");
+                break;
+            }
             ESP_LOGW(TAG, "setup done but no saved wifi; clearing for a fresh pair");
             if (boot_forget_owner("no saved Wi-Fi")) {
                 setup_complete = false;

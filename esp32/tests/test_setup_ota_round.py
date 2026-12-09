@@ -669,6 +669,8 @@ class SetupOtaRoundTest(unittest.TestCase):
                 (0, 1), repeat=9):
             if not complete and provisioned and pending and not skipped:
                 expected = "SETUP_BOOT_CLEAR_OTA_ROUND"   # a token-only setup never runs one
+            elif complete and not provisioned and absent:
+                expected = "SETUP_BOOT_FINISH_UNPAIR"   # whatever supplies Wi-Fi: the owner's networks go with it
             elif override:
                 expected = ("SETUP_BOOT_MARK_COMPLETE" if not complete and provisioned
                             else "SETUP_BOOT_KEEP")
@@ -676,13 +678,11 @@ class SetupOtaRoundTest(unittest.TestCase):
                 if skipped:
                     expected = "SETUP_BOOT_CLEAR_UNFINISHED"   # a token-only setup cut short goes whole
                 elif not provisioned:
-                    expected = "SETUP_BOOT_KEEP"   # saved Wi-Fi alone is an unpaired device
+                    expected = "SETUP_BOOT_KEEP"   # saved Wi-Fi alone (joined before pairing) is no pair
                 else:
                     # A gadget's marker goes last, with its proof key: no legacy pair there.
                     expected = ("SETUP_BOOT_MARK_COMPLETE" if wifi and not gadget
                                 else "SETUP_BOOT_CLEAR_PARTIAL")
-            elif not provisioned and absent:
-                expected = "SETUP_BOOT_FINISH_UNPAIR"
             elif not wifi and muse and not skipped:
                 expected = "SETUP_BOOT_CLEAR_NO_WIFI"
             else:

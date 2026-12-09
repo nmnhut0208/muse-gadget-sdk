@@ -252,6 +252,7 @@ static bool kept(ws_control_action_t action, bool wipe_ok, bool links_ok, bool t
 int main(void) {
     assert(!kept(WS_CONTROL_UNPAIR, true, true, true));      /* device.unpair accepted */
     assert(!kept(WS_CONTROL_UNPAIR, true, false, true));     /* bonds not erased: an error, still unpaired */
+    assert(s_restarts == 1);   /* and restarted: writes are held until then, so it comes back ready to set up */
     assert(!kept(WS_CONTROL_UNPAIR, true, true, false));     /* no worker: restarts */
     assert(s_restarts == 1);
     assert(kept(WS_CONTROL_UNPAIR, false, true, true));      /* nothing erased: still paired */

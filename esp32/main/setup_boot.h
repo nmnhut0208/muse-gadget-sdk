@@ -72,6 +72,9 @@ static inline setup_boot_action_t setup_boot_action(bool setup_complete, bool pr
     if (!setup_complete && provisioned && ota_pending_verify && !wifi_skipped) {
         return SETUP_BOOT_CLEAR_OTA_ROUND;
     }
+    /* An unpair cut short is finished whatever supplies Wi-Fi: the networks
+     * the owner saved go with it, the dev override's own never stored. */
+    if (setup_complete && !provisioned && credentials_absent) return SETUP_BOOT_FINISH_UNPAIR;
     if (wifi_override) {
         return !setup_complete && provisioned ? SETUP_BOOT_MARK_COMPLETE : SETUP_BOOT_KEEP;
     }
@@ -82,7 +85,6 @@ static inline setup_boot_action_t setup_boot_action(bool setup_complete, bool pr
          * a pair without it is a setup cut short, not a legacy pair. */
         return have_wifi && !gadget_proof ? SETUP_BOOT_MARK_COMPLETE : SETUP_BOOT_CLEAR_PARTIAL;
     }
-    if (!provisioned && credentials_absent) return SETUP_BOOT_FINISH_UNPAIR;
     if (!have_wifi && wifi_without_pairing && !wifi_skipped) return SETUP_BOOT_CLEAR_NO_WIFI;
     return SETUP_BOOT_KEEP;
 }

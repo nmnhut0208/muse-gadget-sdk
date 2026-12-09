@@ -668,6 +668,8 @@ static void revoked_refresh_unpairs_and_forgets_wifi(void) {
     CHECK(!strcmp(s_status, "auth_failed"), "status=%s", s_status);
     CHECK(s_owner_wipes == 1 && s_wipe_asked_paired, "a revoked token's unpair kept the owner's apps and files");
     CHECK(s_wifi_copy_forgets == 1, "a revoked token's unpair kept the Wi-Fi driver's or Muse's copy");
+    // Nothing writes a network back before the deferred unpair's restart (a save already under way, say).
+    CHECK(!config_set_str("ssid", "home"), "a network saved after a revoked token's unpair");
 
     app_tick();
     CHECK(s_disconnects == 1 && s_finished_resets == 1 && s_restarts == 1,
@@ -1395,6 +1397,14 @@ static void reboot_handles_each_state(void) {
     CHECK(s_wifi_copy_forgets == 1, "unpaired without Wi-Fi, the Wi-Fi driver's or Muse's copy kept");
     CHECK(s_owner_wipes == 1 && s_wipe_asked_paired, "unpaired without Wi-Fi, the owner's apps and files kept");
     CHECK(s_passcode_forgets == 1, "unpaired without Wi-Fi, the owner's passcode kept");
+    // A network that can't be read isn't one that's gone: the owner keeps the setup and its networks.
+    paired_device();
+    s_owner_wipes = s_wifi_copy_forgets = 0;
+    s_read_fails = "ssid";
+    boot();
+    s_read_fails = NULL;
+    CHECK(s_boot_setup_complete && has("access_token") && s_owner_wipes == 0, "an unreadable network unpaired the owner");
+    expect_wifi_kept("an unreadable network");
 #else
     CHECK(s_boot_setup_complete && has("access_token"), "Link without saved Wi-Fi unpaired");
     CHECK(s_owner_wipes == 0, "a gadget kept paired wiped its owner's apps and files");
@@ -1473,16 +1483,24 @@ static void first_setup_never_keeps_a_hand_set_account(void) {
     CHECK(!has("access_token") && !has("setup_complete"), "commit failed: setup kept");
 }
 
+// A setup's own credentials refused while it runs: its failure cleans up, by the setup's rules. The networks (and a
+// trial's records, to give back) stay for it to put back; only the pairing goes.
 static void revoked_mint_while_pairing_leaves_cleanup_to_setup_failure(void) {
     paired_device();
     CHECK(clear_setup_credentials(SETUP_RESET_UNPAIR), "unpair");
-    put_saved_wifi();   // the setup's network
+    CHECK(config_resume_owner_reset(), "the unpair's restart");
+    put_saved_wifi();   // the networks the setup started with
+    reset_counters();
     s_mint_rc = VM_API_ERR_REVOKED;
     s_setup_stage = "auth";
     CHECK(!accept_pairing_credentials("sdk-token", NULL, "user2"), "mint refused");
+    CHECK(s_mints == 1, "the refused mint never ran");
     CHECK(!atomic_load(&s_unpair_pending) && !atomic_load(&s_token_revoked_reset_pending), "pairing session asked for an unpair");
-    CHECK(setup_wipe_to_clean(SETUP_RESET_FAILED_SETUP), "setup failure");
     expect_wifi_kept("refused mint while pairing");
+    CHECK(s_wifi_copy_forgets == 0, "a setup's refused mint forgot the Wi-Fi driver's or Muse's copy");
+    CHECK(config_set_str("username", "next"), "a setup's refused mint held writes it needs to roll back");
+    CHECK(setup_wipe_to_clean(SETUP_RESET_FAILED_SETUP), "setup failure");
+    expect_wifi_kept("refused mint while pairing, cleaned up");
 }
 
 int main(void) {

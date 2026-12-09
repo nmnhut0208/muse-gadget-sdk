@@ -96,14 +96,17 @@ static void session_tokens_release(void) {
 }
 typedef enum { SETUP_RESET_UNPAIR, SETUP_RESET_KEEP_DEVICE_KEY, SETUP_RESET_FAILED_SETUP } setup_reset_scope_t;
 static bool setup_wipe_to_clean(setup_reset_scope_t scope) {
-    assert(scope == SETUP_RESET_FAILED_SETUP);   /* a failed setup's clean-up: not an unpair, its network kept */
+    /* A failed setup's clean-up keeps its network; one that leaves the gadget with no owner (its old setup not put
+     * back) is an unpair, the networks with it. */
+    assert(scope == (rollback_fails ? SETUP_RESET_UNPAIR : SETUP_RESET_FAILED_SETUP));
     stored_api[0] = stored_noise[0] = '\0';
     wiped = true;
     join_failure = "";
     return true;
 }
 static bool owner_data_forget_making_room(const char *why, bool forget_wifi, bool locks_held) {
-    (void)why; (void)forget_wifi; (void)locks_held;
+    (void)why; (void)locks_held;
+    assert(forget_wifi);   /* only a gadget left with no owner gets here: its networks go */
     owner_wipes++;
     owner_wipe_before_erase = !wiped;
     return !wipe_unrecorded;

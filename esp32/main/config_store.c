@@ -612,6 +612,10 @@ static bool finish_owner_reset(owner_reset_t scope) {
     return true;
 }
 
+void config_freeze_until_restart(void) {
+    atomic_store(&s_owner_reset_reboot_required, true);
+}
+
 bool config_resume_owner_reset(void) {
     atomic_store(&s_owner_reset_blocked, true);
     owner_reset_t scope = read_owner_reset();

@@ -187,6 +187,7 @@ static bool clear_setup_credentials(setup_reset_scope_t scope) {
     return scope == SETUP_RESET_UNPAIR ? config_clear_setup()
          : scope == SETUP_RESET_FAILED_SETUP ? config_clear_failed_setup() : config_unpair();
 }
+#define CONFIG_KEY_LOOKUP_ERROR -1
 #define CONFIG_KEY_NOT_FOUND 0
 #define CONFIG_KEY_FOUND 1
 #define GADGET_PROOF 0   /* app.c's: a Wi-Fi build here (no token proof key) */
@@ -289,12 +290,13 @@ static void check_boot_v2(bool setup, bool token, bool wifi, bool keep_endpoints
     // setup's own) isn't a half-written pair: boot keeps it. Finishing an
     // unpair cut short (the marker without credentials) forgets it, as every
     // unpair does.
-    bool finishes_unpair = setup && !token && !CONFIG_HOMEHUB_WIFI_SSID[0];
+    bool finishes_unpair = setup && !token;
     assert((stored[0][0] != '\0') == (wifi && !finishes_unpair));
     // Tokens and Wi-Fi without the marker are a legacy pair: boot marks it.
     if (!setup && token && (wifi || CONFIG_HOMEHUB_WIFI_SSID[0])) assert(complete);
-    // A marker without credentials is an unpair cut short: boot finishes it.
-    if (setup && !token && !CONFIG_HOMEHUB_WIFI_SSID[0]) assert(!complete);
+    // A marker without credentials is an unpair cut short: boot finishes it,
+    // whatever supplies Wi-Fi.
+    if (setup && !token) assert(!complete);
 }
 static void check_boot(bool setup, bool token, bool wifi, bool keep_endpoints) {
     check_boot_v2(setup, token, wifi, keep_endpoints, false);
