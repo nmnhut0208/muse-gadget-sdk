@@ -1862,34 +1862,53 @@ static bool forget_stored_bonds(void) {
 }
 
 #if CONFIG_BT_NIMBLE_NVS_PERSIST
-// NimBLE's address records (rpa_rec_*: a phone's random address and its identity) outlive ble_gap_unpair() and
-// ble_store_clear() (mg_hogp.c): every one but the kept phone's (keep NULL: every one) goes through the store, from
-// RAM and NVS alike, read from its NVS copy since the store can't list them. A blob it can't read (a read error, the
-// wrong length) is taken as gone: NimBLE loads RAM from the same blobs at boot, so it has no RAM copy to write back,
-// and with no phone to keep the namespace erase that follows takes it. False: a readable one couldn't be deleted, or,
-// with a phone to keep, the namespace couldn't be opened to list them (the caller forgets them all).
-static bool forget_addr_records_but(const ble_addr_t *keep) {
-    ble_addr_t gone[MYNEWT_VAL(BLE_STORE_MAX_BONDS) + 1];
-    int n = 0;
-    bool ok = true;
-    nvs_handle_t h;
-    esp_err_t err = nvs_open("nimble_bond", NVS_READONLY, &h);
-    if (err == ESP_ERR_NVS_NOT_FOUND) return true;   // never written: none
-    if (err != ESP_OK) return keep == NULL;           // can't list them: the namespace erase decides
-    for (int i = 0; i <= MYNEWT_VAL(BLE_STORE_MAX_BONDS) && n < (int)(sizeof(gone) / sizeof(gone[0])); i++) {
-        char key[16];
-        struct ble_store_value_rpa_rec v;
-        size_t len = sizeof(v);
-        snprintf(key, sizeof(key), "rpa_rec_%d", i);
-        err = nvs_get_blob(h, key, &v, &len);
-        if (err != ESP_OK || len != sizeof(v)) continue;   // none there, or one NimBLE couldn't load either
-        if (!keep || ble_addr_cmp(&v.peer_addr, keep) != 0) gone[n++] = v.peer_rpa_addr;
+// The address records to delete: every one but the kept phone's (keep NULL: every one), each once.
+typedef struct {
+    ble_addr_t addrs[2 * (MYNEWT_VAL(BLE_STORE_MAX_BONDS) + 1)];
+    int n;
+    const ble_addr_t *keep;
+} addr_records_t;
+
+static void note_addr_record(addr_records_t *r, const struct ble_store_value_rpa_rec *v) {
+    if (r->keep && ble_addr_cmp(&v->peer_addr, r->keep) == 0) return;
+    for (int i = 0; i < r->n; i++) {
+        if (ble_addr_cmp(&r->addrs[i], &v->peer_rpa_addr) == 0) return;
     }
-    nvs_close(h);
-    for (int i = 0; i < n; i++) {
+    if (r->n < (int)(sizeof(r->addrs) / sizeof(r->addrs[0]))) r->addrs[r->n++] = v->peer_rpa_addr;
+}
+
+static int addr_record_listed(int obj_type, union ble_store_value *val, void *cookie) {
+    (void)obj_type;
+    note_addr_record(cookie, &val->rpa_rec);
+    return 0;
+}
+
+// NimBLE's address records (rpa_rec_*: a phone's random address and its identity) can outlive ble_gap_unpair() and
+// ble_store_clear() (mg_hogp.c): every one but the kept phone's (keep NULL: every one) goes through the store, from
+// RAM and NVS alike. They're listed from the live store, which holds every one NimBLE loaded or wrote whatever its NVS
+// copy now reads (a copy that fails to read, or one an owner data sweep already erased), and from their NVS copies,
+// for a NimBLE whose store can't list them. A blob nothing can read is in neither: NimBLE couldn't load it either, so
+// it has no RAM copy to write back, and with no phone to keep the namespace erase that follows takes it. False: one
+// couldn't be deleted, or, with a phone to keep, the live store couldn't be listed (the caller forgets them all).
+static bool forget_addr_records_but(const ble_addr_t *keep) {
+    addr_records_t r = {.n = 0, .keep = keep};
+    bool ok = true;
+    if (ble_store_iterate(BLE_STORE_OBJ_TYPE_PEER_ADDR, addr_record_listed, &r) != 0 && keep) ok = false;
+    nvs_handle_t h;
+    if (nvs_open("nimble_bond", NVS_READONLY, &h) == ESP_OK) {
+        for (int i = 0; i <= MYNEWT_VAL(BLE_STORE_MAX_BONDS); i++) {
+            char key[16];
+            struct ble_store_value_rpa_rec v;
+            size_t len = sizeof(v);
+            snprintf(key, sizeof(key), "rpa_rec_%d", i);
+            if (nvs_get_blob(h, key, &v, &len) == ESP_OK && len == sizeof(v)) note_addr_record(&r, &v);
+        }
+        nvs_close(h);
+    }
+    for (int i = 0; i < r.n; i++) {
         union ble_store_key k;
         memset(&k, 0, sizeof(k));
-        k.rpa_rec.peer_rpa_addr = gone[i];
+        k.rpa_rec.peer_rpa_addr = r.addrs[i];
         int rc = ble_store_delete(BLE_STORE_OBJ_TYPE_PEER_ADDR, &k);
         if (rc != 0 && rc != BLE_HS_ENOENT) {
             ESP_LOGE(TAG, "couldn't forget a phone's address record (rc=%d)", rc);
@@ -1903,9 +1922,9 @@ static bool forget_addr_records_but(const ble_addr_t *keep) {
 bool ble_server_forget_bonds(void) {
     if (ble_server_is_started()) {
 #if CONFIG_BT_NIMBLE_NVS_PERSIST
-        // The address records first, through the store while their NVS copies still say which they are: a RAM copy
-        // left behind would be written back. Whatever that leaves, the store and the namespace go next, so a record
-        // nothing could read or delete never blocks this or a later owner change.
+        // The address records first, through the store (a RAM copy left behind would be written back). Whatever that
+        // leaves, the store and the namespace go next, so a record nothing could read or delete never blocks this or
+        // a later owner change.
         bool records = forget_addr_records_but(NULL);
         if (!records) ESP_LOGE(TAG, "couldn't forget a bonded phone's address record");
 #else
