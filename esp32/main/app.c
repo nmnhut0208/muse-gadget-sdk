@@ -281,6 +281,10 @@ static atomic_uint s_scan_refresh_flags = ATOMIC_VAR_INIT(0);
 
 // Pairing progress (idle->wifi->auth->vm->done, or failed); logged + heartbeat.
 static const char *s_setup_stage = "idle";
+// From a setup's credential check (its auth and VM steps) to its commit or failure: a token refused meanwhile is that
+// setup's own, its failure's to clean up. Set by the setup itself, never read from the stage above (a phone that
+// disconnects mid-check moves that).
+static atomic_bool s_setup_credentials_on_trial = ATOMIC_VAR_INIT(false);
 
 // ---- UI state (logged in heartbeat, LED driven by state enum) -------------
 static char s_ui_ble[40]    = "idle";
@@ -1021,7 +1025,9 @@ static bool clear_setup_credentials(setup_reset_scope_t scope) {
     bool cleared;
     switch (scope) {
         case SETUP_RESET_KEEP_DEVICE_KEY:
-            cleared = config_unpair();   // Wi-Fi included
+            // Wi-Fi included, writes held until the restart; a write already under way: nothing yet (the caller
+            // tries again once it's done, config_writers_active()).
+            cleared = config_unpair_until_restart();
             break;
         case SETUP_RESET_FAILED_SETUP:
             cleared = config_clear_failed_setup();   // the device key included, the setup's network kept
@@ -1702,11 +1708,11 @@ static void store_pairing_username_unlocked(const char *username) {
 // (defer_unpair_after_revocation()). A setup's own credentials refused while it
 // runs are its failure's to clean up: the networks follow the setup's rules
 // (the ones from before it come back), so only the pairing goes here.
-// A setup's own credentials, stored and in use while it checks them (its auth and VM stages): their refusal is that
-// setup's failure to clean up, by the setup's rules. At any other stage (a re-setup's prompt open, say) the refused
-// token is the committed pairing's.
+// A setup's own credentials, stored and in use while it checks them (s_setup_credentials_on_trial): their refusal is
+// that setup's failure to clean up, by the setup's rules. At any other time (a re-setup's prompt open, say) the
+// refused token is the committed pairing's.
 static bool setups_own_credentials(void) {
-    return !strcmp(s_setup_stage, "auth") || !strcmp(s_setup_stage, "vm");
+    return atomic_load(&s_setup_credentials_on_trial);
 }
 
 static void handle_device_token_revoked_unlocked(const char *context) {
@@ -2721,6 +2727,7 @@ static void on_provision(const char *ssid, const char *password,
 
     if (!require_provisioning_pairing_session(session_generation)) goto done;
     setup_stage_set("auth");
+    atomic_store(&s_setup_credentials_on_trial, true);   // until done: below, or the restart
     if (!commit_pending_image("BLE setup")) {
         setup_fail_for_session("auth", "error_storage", "", session_generation);
         goto done;
@@ -2814,6 +2821,7 @@ static void on_provision(const char *ssid, const char *password,
     // restarts next too, so none runs for the old setup until then.
     if (reprovisioning) forget_vm_session();
     setup_stage_set("done");
+    atomic_store(&s_setup_credentials_on_trial, false);   // committed: the pairing's now
     ui_set_status("auth_ok");
     led_status_set_state(LED_STATE_AUTH_OK);
     mg_glue_setup_changed();
@@ -2841,6 +2849,7 @@ static void on_provision(const char *ssid, const char *password,
     commit_setup_wifi(&wifi_before, vm_checked);
     joined = false;
     setup_stage_set("done");
+    atomic_store(&s_setup_credentials_on_trial, false);   // committed: the pairing's now
     ui_set_status("auth_ok");
     led_status_set_state(LED_STATE_AUTH_OK);
 #endif
@@ -2855,6 +2864,7 @@ static void on_provision(const char *ssid, const char *password,
 #endif  // !CONFIG_MUSE_GADGET_BLE_STANDALONE
 
 done:
+    atomic_store(&s_setup_credentials_on_trial, false);   // committed, or its failure cleaned up
     // A setup that saved its network and then didn't commit (a committed one
     // has no copy left): the saved networks go back to what they were, and so
     // does the trial: the one running before, or none.
@@ -3028,8 +3038,11 @@ static void finish_setup_reset_with_gate_held(void) {
     (void)owner_data_forget_late(true);
 }
 
+// erased (optional): the pairing's erase happened, also when a later step failed (false): the caller keeps the gate and
+// restarts (writes are held until then), after its answer.
 static bool reset_setup_with_gate_held(const char *source,
-                                       setup_reset_scope_t scope) {
+                                       setup_reset_scope_t scope, bool *erased) {
+    if (erased) *erased = false;
     ESP_LOGI(TAG, "%s - reset setup", source);
     setup_stage_set("reset");
     // The owner's apps, files, clips, records and networks go on every build, recorded before the pairing's erase: a
@@ -3048,6 +3061,7 @@ static bool reset_setup_with_gate_held(const char *source,
         ble_server_send_status("error_storage");
         return false;
     }
+    if (erased) *erased = true;
 #if CONFIG_HOMEHUB_ERROR_REPORT
     // A factory reset or an unpair: the device may change hands, so a waiting
     // crash report doesn't go to whoever pairs it next, even if the cleanup
@@ -3064,9 +3078,9 @@ static bool reset_setup_with_gate_held(const char *source,
         ui_set_status("error_storage");
         led_status_set_state(LED_STATE_ERROR);
         ble_server_send_status("error_storage");
-        // The pairing and its networks are gone and writes are held until a restart: restart all the same, so the
-        // gadget comes back unpaired and ready to be set up, and the next boot finishes the rest (the late part).
-        restart_after_setup_reset();
+        // The pairing and its networks are gone and writes are held until a restart: the caller restarts all the
+        // same (*erased), once its answer is out, so the gadget comes back unpaired and ready to be set up, and the
+        // next boot finishes the rest (the late part).
         return false;
     }
     finish_setup_reset_with_gate_held();
@@ -3109,7 +3123,12 @@ static void on_unpair(void) {
         ble_server_send_status("error_operation_in_progress");
         return;
     }
-    if (!reset_setup_with_gate_held("BLE unpair", SETUP_RESET_UNPAIR)) {
+    bool erased = false;
+    if (!reset_setup_with_gate_held("BLE unpair", SETUP_RESET_UNPAIR, &erased)) {
+        if (erased) {
+            restart_after_setup_reset();   // gone but not all of it: back unpaired; the gate stays held
+            return;
+        }
         operation_gate_give();
         return;
     }
@@ -3442,8 +3461,9 @@ static void finish_precleared_setup_reset_with_gate_held(const char *source) {
 }
 
 // setup_gen (optional): reset only if no setup committed since it was read.
-// answer (optional) hears the result before any restart. restart false: a
-// success leaves the restart to the caller, the operation gate still held for it.
+// answer (optional) hears the result before any restart. True: the pairing's
+// erase happened (a later step that failed too, which the answer says); restart
+// false leaves the restart to the caller, the operation gate still held for it.
 static bool reset_setup_checked(const char *source, setup_reset_scope_t scope,
                                 const unsigned *setup_gen,
                                 void (*answer)(bool erased), bool restart) {
@@ -3459,15 +3479,16 @@ static bool reset_setup_checked(const char *source, setup_reset_scope_t scope,
         if (answer) answer(false);
         return false;
     }
-    bool reset = reset_setup_with_gate_held(source, scope);
-    if (!reset) {
+    bool erased = false;
+    bool reset = reset_setup_with_gate_held(source, scope, &erased);
+    if (!erased) {
         operation_gate_give();
         if (answer) answer(false);
         return false;
     }
-    if (answer) answer(true);
-    // Keep the gate reserved until reboot so no setup writer can recreate
-    // credentials after the verified erase.
+    // The pairing's erase happened (a later step's failure included, reset false, which the answer says): keep the
+    // gate reserved until reboot so no setup writer can recreate credentials after the verified erase.
+    if (answer) answer(reset);
     if (restart) restart_after_setup_reset();
     return true;
 }
@@ -3475,6 +3496,23 @@ static bool reset_setup_checked(const char *source, setup_reset_scope_t scope,
 static bool reset_setup_from_control(const char *source,
                                      setup_reset_scope_t scope) {
     return reset_setup_checked(source, scope, NULL, NULL, true);
+}
+
+// The resets handed to the app task, on each tick of either loop (the BLE-only gadget's and app_run's): a factory reset
+// covers an unpair queued alongside it, and an unpair covers a revoked token's. A revoked token's waits for a config
+// write admitted before its hold to finish (nothing is erased under it): it stays queued for the next tick.
+static void run_deferred_resets(void) {
+    bool factory_reset = atomic_exchange_explicit(&s_setup_reset_pending, false, memory_order_acq_rel);
+    bool unpair = atomic_exchange_explicit(&s_unpair_pending, false, memory_order_acq_rel);
+    bool revoked = atomic_exchange_explicit(&s_token_revoked_reset_pending, false, memory_order_acq_rel);
+    if (factory_reset) {
+        reset_setup_from_control("deferred setup reset", SETUP_RESET_UNPAIR);
+    } else if (unpair) {
+        reset_setup_from_control("deferred unpair", SETUP_RESET_UNPAIR);
+    } else if (revoked && !reset_setup_from_control("device token revoked", SETUP_RESET_KEEP_DEVICE_KEY)
+               && config_writers_active()) {
+        atomic_store_explicit(&s_token_revoked_reset_pending, true, memory_order_release);
+    }
 }
 
 static void reset_default_vm_with_gate_held(void) {
@@ -5435,18 +5473,7 @@ static void __attribute__((noreturn)) run_ble_standalone(void) {
 
     stack_monitor_t stack = STACK_MONITOR_INIT;
     for (unsigned tick = 0;; tick++) {
-        // A factory reset covers an unpair queued alongside it, and an unpair
-        // covers a revoked token's.
-        bool factory_reset = atomic_exchange_explicit(&s_setup_reset_pending, false, memory_order_acq_rel);
-        bool unpair = atomic_exchange_explicit(&s_unpair_pending, false, memory_order_acq_rel);
-        bool revoked = atomic_exchange_explicit(&s_token_revoked_reset_pending, false, memory_order_acq_rel);
-        if (factory_reset) {
-            reset_setup_from_control("deferred setup reset", SETUP_RESET_UNPAIR);
-        } else if (unpair) {
-            reset_setup_from_control("deferred unpair", SETUP_RESET_UNPAIR);
-        } else if (revoked) {
-            reset_setup_from_control("device token revoked", SETUP_RESET_KEEP_DEVICE_KEY);
-        }
+        run_deferred_resets();
         gadget_clear_poll();
         vTaskDelay(pdMS_TO_TICKS(1000));
         muse_bootguard_tick_reachable();   // stays reachable, not only becomes reachable
@@ -6085,21 +6112,7 @@ void app_run(void) {
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
         owner_wipe_retire();   // a cleanup whose passcode save was still pending
 #endif
-        // A factory reset covers an unpair queued alongside it, and an unpair
-        // covers a revoked token's.
-        bool factory_reset = atomic_exchange_explicit(&s_setup_reset_pending, false,
-                                                      memory_order_acq_rel);
-        bool unpair = atomic_exchange_explicit(&s_unpair_pending, false,
-                                               memory_order_acq_rel);
-        bool revoked = atomic_exchange_explicit(&s_token_revoked_reset_pending, false,
-                                                memory_order_acq_rel);
-        if (factory_reset) {
-            reset_setup_from_control("deferred setup reset", SETUP_RESET_UNPAIR);
-        } else if (unpair) {
-            reset_setup_from_control("deferred unpair", SETUP_RESET_UNPAIR);
-        } else if (revoked) {
-            reset_setup_from_control("device token revoked", SETUP_RESET_KEEP_DEVICE_KEY);
-        }
+        run_deferred_resets();
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
         gadget_clear_poll();
 #endif

@@ -56,7 +56,7 @@ class LinkUnpairStorageContractTest(unittest.TestCase):
         reset = _function_body(self.app, "static bool reset_setup_with_gate_held(")
         finish = _function_body(self.app, "static void finish_setup_reset_with_gate_held(")
         gate = body.index('operation_gate_take(0, "BLE unpair")')
-        shared = body.index('reset_setup_with_gate_held("BLE unpair", SETUP_RESET_UNPAIR)')
+        shared = body.index('reset_setup_with_gate_held("BLE unpair", SETUP_RESET_UNPAIR, &erased)')
         disconnect = body.index("ble_server_disconnect_client()")
         self.assertLess(gate, shared)
         self.assertLess(shared, disconnect)
@@ -104,10 +104,10 @@ class LinkUnpairStorageContractTest(unittest.TestCase):
         self.assertIn("if (!setup_wipe_to_clean(scope))", helper)
         self.assertLess(helper.index("if (!setup_wipe_to_clean(scope))"),
                         helper.index("finish_setup_reset_with_gate_held()"))
-        self.assertIn("if (!reset) {", reset)
+        self.assertIn("if (!erased) {", reset)
         self.assertIn("operation_gate_take(portMAX_DELAY", reset)
         self.assertNotIn("pdMS_TO_TICKS(30000)", reset)
-        failure = _function_body(reset, "if (!reset)")
+        failure = _function_body(reset, "if (!erased)")
         self.assertIn("operation_gate_give()", failure)
         self.assertIn("return false", failure)
         self.assertIn("restart_after_setup_reset()", reset)
@@ -155,8 +155,10 @@ class LinkUnpairStorageContractTest(unittest.TestCase):
         self.assertNotIn("reset_setup_from_control", status)
 
         app_run = _function_body(self.app, "void app_run(")
-        deferred = app_run.index("atomic_exchange_explicit(&s_unpair_pending, false")
-        reset_call = app_run.index(
+        self.assertIn("run_deferred_resets();", app_run)
+        run = _function_body(self.app, "static void run_deferred_resets(")
+        deferred = run.index("atomic_exchange_explicit(&s_unpair_pending, false")
+        reset_call = run.index(
             'reset_setup_from_control("deferred unpair", SETUP_RESET_UNPAIR)'
         )
         self.assertLess(deferred, reset_call)

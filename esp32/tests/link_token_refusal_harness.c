@@ -109,8 +109,16 @@ static int nvs_used(void) {
     for (int i = 0; i < MAX_KEYS; i++) n += s_nvs[i].used;
     return n;
 }
+// Runs once while a write of this key is under way (admitted, its NVS write not yet done).
+static const char *s_on_set_key;
+static void (*s_on_set)(void);
 esp_err_t nvs_set_str(nvs_handle_t h, const char *key, const char *value) {
     (void)h;
+    if (s_on_set && s_on_set_key && strcmp(key, s_on_set_key) == 0) {
+        void (*hook)(void) = s_on_set;
+        s_on_set = NULL;
+        hook();
+    }
     if (s_nvs_fail_key && strcmp(key, s_nvs_fail_key) == 0) return ESP_FAIL;
     if (s_nvs_room && nvs_used() >= s_nvs_room) return ESP_ERR_NVS_NOT_ENOUGH_SPACE;   /* a write needs an entry */
     nvs_put(key, value);
@@ -278,8 +286,12 @@ static char *dup(const char *s) {
 }
 static char s_vm_url[] = "wss://vm.example/";
 static char s_vm_name[] = "vm";
+static const char *s_setup_stage = "idle";
+static atomic_bool s_setup_credentials_on_trial;
+static const char *s_stage_on_fetch;   // what the UI's stage becomes during a fetch (the phone disconnecting, say)
 int vm_api_fetch_vms(const char *access, vm_info_t *out, int max) {
     (void)access;
+    if (s_stage_on_fetch) s_setup_stage = s_stage_on_fetch;
     s_fetches++;
     s_now += s_fetch_takes_us;
     s_fetch_budget_ms = s_budget_ms;
@@ -368,7 +380,6 @@ static bool commit_pending_image_on_this_stack(const char *reason) {
 static int64_t s_bound_vm_retry_at_us = 0;
 static int64_t s_bound_vm_retry_interval_us = BOUND_VM_RETRY_MIN_INTERVAL_US;
 static bool s_ble_started = false;
-static const char *s_setup_stage = "idle";
 
 // The firmware's pieces the extracted paths call (the passcode, the boot
 // guard's SAFE way out, a Wi-Fi gadget's token pair lock and expiry): not what this
@@ -729,6 +740,35 @@ static void revoked_behind_a_resetup_prompt(void) {
     CHECK(!config_set_str("ssid", "home"), "a network saved after a revoked token's unpair (prompt)");
     atomic_store(&s_token_revoked_reset_pending, false);
     s_setup_stage = "done";
+}
+
+// A Wi-Fi write already under way (a proxy save, outside the setup gate) when the token is revoked: nothing is erased
+// under it, the deferred unpair waits for it (a later tick), then erases everything, what it wrote included.
+static void revoke_and_tick_during_a_write(void) {
+    vm_info_t vms[1];
+    s_fetch_rc = VM_API_ERR_AUTH;
+    s_refresh_rc = VM_API_ERR_REVOKED;
+    CHECK(fetch_vms_with_refresh_with_gate_held(vms, 1) == VM_API_ERR_AUTH, "fetch rc");
+    CHECK(has("access_token") && has("setup_complete"), "a revoked token's unpair erased under a write");
+    app_tick();
+    CHECK(has("access_token") && has("setup_complete"), "the deferred unpair erased under a write");
+    CHECK(atomic_load(&s_token_revoked_reset_pending), "the deferred unpair gave up while a write was under way");
+}
+static void revoked_while_a_wifi_write_is_under_way(void) {
+    paired_device();
+    reset_counters();
+    s_on_set_key = "wifi_others";
+    s_on_set = revoke_and_tick_during_a_write;
+    CHECK(config_set_str("wifi_others", "[{\"ssid\":\"office\"}]"), "the write admitted before the hold lands");
+    CHECK(!s_on_set, "the write never reached NVS");
+    CHECK(has("wifi_others") && !config_set_str("ssid", "home"), "writes not held after the revocation");
+    app_tick();
+    expect_pairing_gone("revoked during a write");
+    expect_wifi_gone("revoked during a write");
+    CHECK(s_restarts == 1 && !atomic_load(&s_token_revoked_reset_pending), "the deferred unpair didn't finish");
+    CHECK(config_device_key_state() != CONFIG_DEVICE_KEY_UNUSABLE, "the deferred unpair broke the device key");
+    s_fetch_rc = s_refresh_rc = 0;
+    CHECK(config_resume_owner_reset(), "restart");
 }
 
 static void revoked_mint_unpairs_and_forgets_wifi(void) {
@@ -1520,6 +1560,24 @@ static void first_setup_never_keeps_a_hand_set_account(void) {
     s_nvs_fail_key = NULL;
     CHECK(s_auth_oks == 0 && !strcmp(s_pairing_failure, "error_storage"), "commit failed: %s", s_pairing_failure);
     CHECK(!has("access_token") && !has("setup_complete"), "commit failed: setup kept");
+
+#if !PAIR_THEN_RESTART
+    // The phone disconnects during the setup's VM check (the stage the UI shows moves on) and the token service then
+    // calls the setup's new token dead: still that setup's own, its failure's to clean up. The Wi-Fi driver's and
+    // Muse's copies stay, nothing is held from writing, and no unpair is left pending.
+    unset_device_with_a_hand_set_account();
+    s_fetch_rc = VM_API_ERR_AUTH;
+    s_refresh_rc = VM_API_ERR_REVOKED;
+    s_stage_on_fetch = "advertising";
+    provision(NULL);
+    s_stage_on_fetch = NULL;
+    s_fetch_rc = s_refresh_rc = 0;
+    CHECK(s_auth_oks == 0 && !has("access_token") && !has("setup_complete"), "refused setup: setup stored");
+    CHECK(s_wifi_copy_forgets == 0, "a setup's refused token forgot the Wi-Fi driver's or Muse's copy");
+    CHECK(!atomic_load(&s_token_revoked_reset_pending), "a setup's refused token left an unpair pending");
+    CHECK(config_set_str("username", "next"), "a setup's refused token held writes");
+    CHECK(!atomic_load(&s_setup_credentials_on_trial), "the setup's credentials still on trial after it");
+#endif
 }
 
 // A setup's own credentials refused while it runs: its failure cleans up, by the setup's rules. The networks (and a
@@ -1532,7 +1590,9 @@ static void revoked_mint_while_pairing_leaves_cleanup_to_setup_failure(void) {
     reset_counters();
     s_mint_rc = VM_API_ERR_REVOKED;
     s_setup_stage = "auth";
+    atomic_store(&s_setup_credentials_on_trial, true);   // as on_provision does before its credentials
     CHECK(!accept_pairing_credentials("sdk-token", NULL, "user2"), "mint refused");
+    atomic_store(&s_setup_credentials_on_trial, false);
     CHECK(s_mints == 1, "the refused mint never ran");
     CHECK(!atomic_load(&s_unpair_pending) && !atomic_load(&s_token_revoked_reset_pending), "pairing session asked for an unpair");
     expect_wifi_kept("refused mint while pairing");
@@ -1553,6 +1613,7 @@ int main(void) {
     (void)muse_restart_soon_after;
     revoked_refresh_unpairs_and_forgets_wifi();
     revoked_behind_a_resetup_prompt();
+    revoked_while_a_wifi_write_is_under_way();
     revoked_mint_unpairs_and_forgets_wifi();
     refused_refresh_keeps_everything_and_backs_off();
     transient_failures_change_nothing();

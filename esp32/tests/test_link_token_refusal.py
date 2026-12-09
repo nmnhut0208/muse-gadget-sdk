@@ -97,6 +97,7 @@ FUNCTIONS = (
     "static void on_unpair(",
     "static bool reset_setup_checked(",
     "static bool reset_setup_from_control(",
+    "static void run_deferred_resets(",
     "static void on_button_long_press(",
     "static void reset_setup_task(",
     "void app_reset_setup_async(",

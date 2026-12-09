@@ -230,7 +230,7 @@ class LinkErrorReportResetTest(unittest.TestCase):
         self.run_harness(["static bool reset_setup_with_gate_held("], r"""
 static bool kept(setup_reset_scope_t scope, bool wipe_ok, bool links_ok) {
     s_report = true; s_wipe_ok = wipe_ok; s_links_ok = links_ok;
-    (void)reset_setup_with_gate_held("test", scope);
+    (void)reset_setup_with_gate_held("test", scope, NULL);
     return s_report;
 }
 int main(void) {

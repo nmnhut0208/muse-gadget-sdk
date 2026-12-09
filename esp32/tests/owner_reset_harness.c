@@ -284,7 +284,7 @@ static void cut_matrix(bool full, bool immediate) {
     // Also cut every commit in the reconstructed resume, with scope only on disk.
     for (int n = 1; n < total; ++n) {
         fixture(full, immediate);
-        put("owner_reset", full ? "forget_wifi" : "keep_wifi");
+        put("owner_reset", full ? "forget_wifi" : "failed_setup");
         reboot_ram();
         cut_at = n;
         if (!setjmp(cut)) { CHECK(boot()); CHECK(false); }
@@ -297,14 +297,14 @@ static void cut_matrix(bool full, bool immediate) {
 }
 static void failure_matrix(bool full, bool immediate, bool resume) {
     fixture(full, immediate);
-    if (resume) put("owner_reset", full ? "forget_wifi" : "keep_wifi");
+    if (resume) put("owner_reset", full ? "forget_wifi" : "failed_setup");
     CHECK(resume ? config_resume_owner_reset() : reset_owner());
     int total = events;
     char ops[512];
     memcpy(ops, event_ops, sizeof(ops));
     for (int n = 1; n <= total; ++n) {
         fixture(full, immediate);
-        if (resume) put("owner_reset", full ? "forget_wifi" : "keep_wifi");
+        if (resume) put("owner_reset", full ? "forget_wifi" : "failed_setup");
         fail_at = n;
         CHECK(!(resume ? boot() : reset_owner()));
         invariant();
@@ -330,7 +330,7 @@ static void failure_matrix(bool full, bool immediate, bool resume) {
 static void live_boot_retry(void) {
     for (int full = 0; full < 2; ++full) {
         fixture(full, false);
-        put("owner_reset", full ? "forget_wifi" : "keep_wifi");
+        put("owner_reset", full ? "forget_wifi" : "failed_setup");
         CHECK(config_resume_owner_reset());
         int total = events;
         char ops[512];
@@ -340,7 +340,7 @@ static void live_boot_retry(void) {
         // the delay and start once, only after recovery completes.
         for (int n = 1; n <= total; ++n) {
             fixture(full, false);
-            put("owner_reset", full ? "forget_wifi" : "keep_wifi");
+            put("owner_reset", full ? "forget_wifi" : "failed_setup");
             fail_at = n;
             recover_on_delay = true;
             CHECK(boot());
@@ -462,8 +462,15 @@ static void scope_and_unauthenticated_cleanup(void) {
     CHECK(config_clear_failed_setup()); // retry cannot narrow original owner's scope
     complete();
     fixture(true, false);
-    put("owner_reset", "keep_wifi");
+    put("owner_reset", "failed_setup");
     CHECK(config_clear_setup()); // an explicit broader reset upgrades the scope
+    complete();
+    // An unpair from firmware before every unpair forgot Wi-Fi, cut short ("keep_wifi"): boot finishes it with the
+    // networks too, never leaving an unpaired device with the last owner's.
+    fixture(true, false);
+    put("owner_reset", "keep_wifi");
+    reboot_ram();
+    CHECK(boot());
     complete();
     fixture(false, false);
     CHECK(config_unpair()); // unauthenticated rejection/housekeeping

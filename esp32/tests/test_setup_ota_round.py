@@ -139,6 +139,7 @@ static bool link_pairing_provisioning_session_valid(uint32_t g) { return g != 0;
 static bool require_provisioning_pairing_session(uint32_t g) { return g != 0; }
 static bool link_pairing_session_is_current(uint32_t g) { return g != 0; }
 static void setup_stage_set(const char *s) { (void)s; }
+static atomic_bool s_setup_credentials_on_trial;
 static bool ble_server_send_pairing_status(const char *s, uint32_t g) {
     (void)g;
     snprintf(g_status, sizeof(g_status), "%s", s);

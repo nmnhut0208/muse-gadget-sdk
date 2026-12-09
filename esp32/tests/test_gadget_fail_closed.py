@@ -162,7 +162,7 @@ class ARelayedServerUnpairResetsTheGadget(unittest.TestCase):
         self.assertIn('xTaskCreate(ws_unpaired_task, "ws_unpair", 4096, NULL, 4, NULL)', cb)
         self.assertIn("atomic_store_explicit(&s_unpair_pending, true, memory_order_release);", cb)
         ble_only = app[app.index("noise_ctrl_set_status_cb(on_ble_session_status);"):]
-        self.assertIn('reset_setup_from_control("deferred unpair", SETUP_RESET_UNPAIR);', ble_only[:4000])
+        self.assertIn("run_deferred_resets();", ble_only[:4000])   # the queued resets, as app_run runs them
         nc = (ROOT / "main" / "noise_control.cpp").read_text()
         self.assertIn('extern "C" void noise_ctrl_set_status_cb(noise_ctrl_status_cb on_status) {\n    s_status_cb = on_status;', nc)
 

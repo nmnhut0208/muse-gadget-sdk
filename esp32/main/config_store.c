@@ -213,8 +213,8 @@ static const char *OWNER_RESET_KEY = "owner_reset";
 typedef enum {
     OWNER_RESET_ERROR = -1,
     OWNER_RESET_NONE,
-    OWNER_RESET_KEEP_WIFI,
-    OWNER_RESET_FORGET_WIFI,
+    OWNER_RESET_FAILED_SETUP,   /* a failed setup's clean-up: the network it saved stays */
+    OWNER_RESET_FORGET_WIFI,    /* every unpair and reset */
 } owner_reset_t;
 
 static bool nvs_encryption_possible(void) {
@@ -480,7 +480,7 @@ bool config_erase_face(void) {
 
 typedef enum { JOURNAL_CLOSED, JOURNAL_OPEN, JOURNAL_UNKNOWN } journal_state_t;
 static journal_state_t journal_state(void);
-static bool copy_key(const char *from, const char *to);
+static bool copy_key(const char *from, const char *to, bool past_hold);
 
 bool config_clear_pairing(void) {
     // The endpoints, then the re-provisioning journal's marker, before the
@@ -518,7 +518,7 @@ bool config_clear_pairing(void) {
     // latch makes it unusable meanwhile).
     if (cleared && journal == JOURNAL_OPEN && !atomic_load(&s_owner_reset_blocked)) {
         for (size_t i = 0; cleared && i < DEVICE_KEY_KEY_COUNT; i++) {
-            cleared = copy_key(DEVICE_KEY_KEPT_KEYS[i], DEVICE_KEY_KEYS[i]);
+            cleared = copy_key(DEVICE_KEY_KEPT_KEYS[i], DEVICE_KEY_KEYS[i], true);   // the erase's own step
         }
     }
     cleared = cleared && clear_and_verify(first, sizeof(first) / sizeof(first[0]))
@@ -544,7 +544,10 @@ static owner_reset_t read_owner_reset(void) {
     nvs_close(h);
     if (err == ESP_ERR_NVS_NOT_FOUND) return OWNER_RESET_NONE;
     if (err != ESP_OK) return OWNER_RESET_ERROR;
-    if (strcmp(value, "keep_wifi") == 0) return OWNER_RESET_KEEP_WIFI;
+    // "keep_wifi" is an unpair from firmware before every unpair forgot Wi-Fi (or its failed setup's clean-up, which
+    // can't be told apart): finished now, it forgets Wi-Fi too. A failed setup's clean-up writes "failed_setup".
+    if (strcmp(value, "failed_setup") == 0) return OWNER_RESET_FAILED_SETUP;
+    if (strcmp(value, "keep_wifi") == 0) return OWNER_RESET_FORGET_WIFI;
     if (strcmp(value, "forget_wifi") == 0) return OWNER_RESET_FORGET_WIFI;
     return OWNER_RESET_ERROR;
 }
@@ -616,7 +619,11 @@ bool config_unpair_until_restart(void) {
     // Writers join their set before checking the latch (config_set_str()): one
     // already in has passed it, so the erase waits for it.
     atomic_store(&s_owner_reset_reboot_required, true);
-    return atomic_load(&s_config_writers) == 0 && config_unpair();
+    return !config_writers_active() && config_unpair();
+}
+
+bool config_writers_active(void) {
+    return atomic_load(&s_config_writers) != 0;
 }
 
 bool config_resume_owner_reset(void) {
@@ -658,7 +665,7 @@ static bool begin_owner_reset(owner_reset_t requested) {
     if (previous == OWNER_RESET_ERROR) return false;
     // A retry must not narrow an interrupted factory reset to keep-Wi-Fi.
     owner_reset_t scope = previous == OWNER_RESET_FORGET_WIFI ? previous : requested;
-    const char *value = scope == OWNER_RESET_FORGET_WIFI ? "forget_wifi" : "keep_wifi";
+    const char *value = scope == OWNER_RESET_FORGET_WIFI ? "forget_wifi" : "failed_setup";
     esp_err_t err = write_str(OWNER_RESET_KEY, value);
     if (err == ESP_ERR_NVS_NOT_ENOUGH_SPACE && config_make_room_for_reset(scope == OWNER_RESET_FORGET_WIFI)) {
         err = write_str(OWNER_RESET_KEY, value);   // still no room: no reset, and nothing it guards has gone
@@ -668,7 +675,7 @@ static bool begin_owner_reset(owner_reset_t requested) {
 }
 
 bool config_clear_failed_setup(void) {
-    return begin_owner_reset(OWNER_RESET_KEEP_WIFI);
+    return begin_owner_reset(OWNER_RESET_FAILED_SETUP);
 }
 
 bool config_clear_setup(void) {
@@ -968,7 +975,9 @@ bool config_clear_setup_complete(void) {
 // ---- Re-provisioning journal ------------------------------------------------
 
 // Copies one key's value to another key, an absent value as an absent key.
-static bool copy_key(const char *from, const char *to) {
+// past_hold: the erase's own step (config_clear_pairing() putting the committed binding back), which goes on while
+// config writes are held until a restart (config_unpair_until_restart()); every other copy is an ordinary write.
+static bool copy_key(const char *from, const char *to, bool past_hold) {
     nvs_handle_t h;
     if (nvs_open(NS, NVS_READONLY, &h) != ESP_OK) return false;
     size_t len = 0;
@@ -989,7 +998,7 @@ static bool copy_key(const char *from, const char *to) {
     if (err == ESP_ERR_NVS_NOT_FOUND) {
         ok = config_erase_key(to);
     } else {
-        ok = err == ESP_OK && config_set_str(to, value);
+        ok = err == ESP_OK && (past_hold ? write_str(to, value) == ESP_OK : config_set_str(to, value));
     }
     if (value) {
         wipe(value, cap);
@@ -1038,7 +1047,7 @@ static bool reprovision_begin(void) {
     // copies nothing restores (boot erases them).
     bool ok = config_erase_key(REPROVISION_OPEN_KEY);
     for (size_t i = 0; ok && i < REPROVISION_COUNT; i++) {
-        ok = copy_key(REPROVISION_KEYS[i][0], REPROVISION_KEYS[i][1]);
+        ok = copy_key(REPROVISION_KEYS[i][0], REPROVISION_KEYS[i][1], false);
     }
     ok = ok && config_set_str(REPROVISION_OPEN_KEY, "1");
     if (!ok) {
@@ -1074,7 +1083,7 @@ static bool reprovision_rollback(void) {
     }
     bool ok = true;
     for (size_t i = 0; i < REPROVISION_COUNT; i++) {
-        if (!copy_key(REPROVISION_KEYS[i][1], REPROVISION_KEYS[i][0])) ok = false;
+        if (!copy_key(REPROVISION_KEYS[i][1], REPROVISION_KEYS[i][0], false)) ok = false;
     }
     // Only once every value is back does the journal go; until then a
     // retry, or the next boot, restores again.

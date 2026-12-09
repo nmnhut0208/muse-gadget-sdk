@@ -142,8 +142,11 @@ bool config_clear_failed_setup(void);
 // from here no config write until the restart, so a network saved meanwhile
 // never comes back, as a reset that forgets Wi-Fi does; reads and erases go on.
 // A writer already inside NVS could still land after the erase: then nothing
-// is erased, false, and the deferred unpair erases once it's done.
+// is erased, false (config_writers_active() says so), and the caller tries
+// again once it's done.
 bool config_unpair_until_restart(void);
+// A config write is under way (admitted before a hold, not yet done).
+bool config_writers_active(void);
 
 // Resume an interrupted owner reset with its original scope. Call immediately
 // after config_store_init(), before WiFi, identity or any credential consumer.

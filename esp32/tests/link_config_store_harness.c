@@ -914,6 +914,20 @@ static void test_unpair_retiring_an_open_journal_keeps_the_committed_binding(voi
     CHECK(!config_reprovision_open() && !find_entry("rp_dk") && !find_entry("access_token"), "journal and pair gone");
     CHECK(config_device_key_state() == CONFIG_DEVICE_KEY_PRESENT
           && strcmp(value_of("bound_vm_kind"), "attested") == 0, "the committed binding kept, live");
+    // The same with writes held until the restart (a revoked token's unpair at run time): putting the committed
+    // binding back is the erase's own step, never held; other writes are.
+    fake_reset();
+    put_counting_binding();
+    fake_put("access_token", "old-access");
+    fake_put("refresh_token", "old-refresh");
+    fake_put("ssid", "home");
+    CHECK(config_reprovision_begin(), "begin");
+    CHECK(config_clear_device_key(), "a keyless setup again, cut short here");
+    CHECK(config_unpair_until_restart(), "a revoked token's unpair, writes held");
+    CHECK(!config_reprovision_open() && !find_entry("access_token") && !find_entry("ssid"), "journal, pair and Wi-Fi gone");
+    CHECK(config_device_key_state() == CONFIG_DEVICE_KEY_PRESENT
+          && strcmp(value_of("bound_vm_kind"), "attested") == 0, "the committed binding not put back under the hold");
+    CHECK(!config_set_str("ssid", "saved-after"), "a write after the unpair, before its restart");
 
     // A committed keyless setup set up again keyed: the staged key goes.
     fake_reset();
