@@ -298,10 +298,10 @@ int main(void) {
         finish = _function_body(source, "static bool finish_owner_reset(")
         pairing = listed("bool config_clear_pairing(")
         self.assertIn("clear_and_verify(DEVICE_KEY_KEYS", finish)
-        self.assertLess(finish.index("!config_clear_pairing()"),
-                        finish.index("!clear_and_verify(DEVICE_KEY_KEYS"))
-        self.assertLess(finish.index("!clear_and_verify(DEVICE_KEY_KEYS"),
-                        finish.index("!clear_and_verify(intent_keys"))
+        self.assertLess(finish.index("config_clear_pairing()"),
+                        finish.index("clear_and_verify(DEVICE_KEY_KEYS"))
+        self.assertLess(finish.index("clear_and_verify(DEVICE_KEY_KEYS"),
+                        finish.index("clear_and_verify(intent_keys"))
         # A revoked refresh token is an unauthenticated server signal: it may
         # drop the token pair and the saved Wi-Fi (config_unpair() is
         # config_clear_pairing(), Wi-Fi and the marker), never the device key

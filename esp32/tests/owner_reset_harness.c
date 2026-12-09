@@ -216,6 +216,8 @@ static void reboot_ram(void) {
     atomic_store(&s_owner_reset_blocked, false);
     atomic_store(&s_owner_reset_reboot_required, false);
     s_written_scope = OWNER_RESET_NONE;
+    atomic_store(&s_reset_took, false);
+    atomic_store(&s_reset_erasing, false);
     atomic_store(&s_config_writers, 0);
     atomic_store(&s_journal_seq, 0);   // a journal change a cut stopped: RAM is gone
     atomic_store(&s_journal_changing, false);

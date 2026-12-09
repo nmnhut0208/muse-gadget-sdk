@@ -153,10 +153,11 @@ bool config_writes_held(void);
 // Hold config writes until a restart, as config_unpair_until_restart() does,
 // with nothing erased yet.
 void config_hold_writes_until_restart(void);
-// A reset that failed owes the restart its held writes need: its record is
-// stored (boot finishes it), or the pairing's tokens read back gone. False:
-// nothing of it took, or the store can't be read; the caller tries again.
-// The one rule every reset path that can fail part-way restarts by.
+// A reset that failed owes the restart its held writes need: one this boot
+// made durable progress (its record written, which boot finishes, or a key
+// its erase removed), as the store recorded it, never inferred from what's
+// left. False: nothing of it took; the caller tries again. The one rule every
+// reset path that can fail part-way restarts by.
 bool config_reset_restart_owed(void);
 
 // Resume an interrupted owner reset as an unpair (every record: Wi-Fi too). Call immediately

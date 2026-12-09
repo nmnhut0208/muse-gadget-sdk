@@ -683,6 +683,12 @@ static bool join_cancelled(bool *cancelled) {
 // internal-RAM stack (NVS).
 static app_wifi_join_t join_saved_networks(int timeout_ms, join_mode_t mode,
                                            bool led, char *joined) {
+    // A boot's unpair that couldn't finish (s_boot_unpair_pending): the last owner's networks may still be saved, and
+    // none is joined until it has.
+    if (atomic_load_explicit(&s_boot_unpair_pending, memory_order_acquire)) {
+        joined[0] = '\0';
+        return APP_WIFI_BUSY;
+    }
     int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000;
     wifi_known_list_t *list = malloc(sizeof(*list));
     wifi_scan_entry_t *seen = malloc(WIFI_JOIN_SCAN_MAX * sizeof(*seen));
@@ -1738,18 +1744,23 @@ static uint64_t token_digest(const char *token) {
     return h;
 }
 
-// A pair stored since the token service refused one (s_refused_refresh_digest): not the refused pair. False when
-// the refused one, or none, is stored, or nothing was refused. Under the lock its writer takes.
-static bool refused_pair_replaced_locked(void) {
-    if (!s_refused_refresh_digest) return false;
+// Whether the pair stored now is newer than the one the token service refused (s_refused_refresh_digest), under the
+// lock its writer takes: *replaced false also when none is stored (erased already) or nothing was noted. False: it
+// can't be read (an NVS error, no memory), never taken for either.
+static bool refused_pair_checked_locked(bool *replaced) {
+    *replaced = false;
+    if (!s_refused_refresh_digest) return true;
+    config_key_lookup_t key = config_key_lookup("refresh_token");
+    if (key == CONFIG_KEY_NOT_FOUND) return true;
+    if (key != CONFIG_KEY_FOUND) return false;
     char *access = calloc(1, TOKEN_BUF_BYTES), *now = calloc(1, TOKEN_BUF_BYTES);
-    bool replaced = access && now && config_get_token_pair(access, TOKEN_BUF_BYTES, now, TOKEN_BUF_BYTES) && now[0]
-                    && token_digest(now) != s_refused_refresh_digest;
+    bool read = access && now && config_get_token_pair(access, TOKEN_BUF_BYTES, now, TOKEN_BUF_BYTES) && now[0];
+    if (read) *replaced = token_digest(now) != s_refused_refresh_digest;
     for (volatile char *c = access; c && c < access + TOKEN_BUF_BYTES; c++) *c = 0;
     for (volatile char *c = now; c && c < now + TOKEN_BUF_BYTES; c++) *c = 0;
     free(access);
     free(now);
-    return replaced;
+    return read;
 }
 
 // A setup's own credentials, stored and in use while it checks them (s_setup_credentials_on_trial): their refusal is
@@ -3160,6 +3171,7 @@ static bool boot_forget_owner(const char *why) {
         ESP_LOGE(TAG, "%s: the owner data wipe wasn't recorded; the setup stays", why);
         return false;
     }
+    bool whole = config_is_provisioned();   // its tokens there before: an unpair a power cut stopped had erased them
     bool erased = config_unpair_until_restart();
     for (int i = 0; !erased && config_writers_active() && i < 50; i++) {
         vTaskDelay(pdMS_TO_TICKS(100));
@@ -3167,7 +3179,7 @@ static bool boot_forget_owner(const char *why) {
     }
     if (!erased) {
         ESP_LOGE(TAG, "%s: setup deletion could not be verified", why);
-        if (!config_reset_restart_owed() && config_resume_owner_reset()) return false;   // nothing took
+        if (whole && !config_reset_restart_owed() && config_resume_owner_reset()) return false;   // nothing took
         atomic_store_explicit(&s_boot_unpair_pending, true, memory_order_release);
         return false;
     }
@@ -3575,7 +3587,7 @@ static bool reset_setup_from_control(const char *source,
 // stays; checked under the token locks, and writes are held from there, so none replaces it before the erase. One
 // that didn't go through (a config write admitted before a hold still under way, which it never erases under, or a
 // storage error) stays queued, with every request it covered, and is tried again with a growing wait, at most
-// DEFERRED_RESET_MAX_WAIT ticks: never given up, never a restart for a failure.
+// DEFERRED_RESET_MAX_WAIT heartbeat ticks: never given up, never a restart for a failure.
 static void run_deferred_resets(void) {
     enum { DEFERRED_RESET_MAX_WAIT = 64 };
     static unsigned failures, wait;
@@ -3614,8 +3626,10 @@ static void run_deferred_resets(void) {
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
             session_tokens_lock_take();
 #endif
-            newer = newer || refused_pair_replaced_locked();
-            if (!newer) config_hold_writes_until_restart();
+            bool replaced = false;
+            bool checked = newer || refused_pair_checked_locked(&replaced);
+            newer = newer || replaced;
+            if (checked && !newer) config_hold_writes_until_restart();
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
             session_tokens_lock_give();
 #endif
@@ -3624,6 +3638,9 @@ static void run_deferred_resets(void) {
             if (newer) {
                 ESP_LOGW(TAG, "a revoked token's unpair found a newer pair; keeping it");
                 done = true;
+            } else if (!checked) {
+                ESP_LOGW(TAG, "a revoked token's unpair couldn't read the pair stored now; trying again");
+                done = false;   // never an erase it can't check
             } else {
                 done = reset_setup_with_gate_held("device token revoked", SETUP_RESET_KEEP_DEVICE_KEY, &erased) || erased;
             }
@@ -3644,7 +3661,7 @@ static void run_deferred_resets(void) {
     if (revoked) atomic_store_explicit(&s_token_revoked_reset_pending, true, memory_order_release);
     failures++;
     wait = failures < 7 ? (1u << (failures - 1)) - 1 : DEFERRED_RESET_MAX_WAIT;   // 0, 1, 3, ... 63, then 64
-    ESP_LOGE(TAG, "a deferred reset didn't go through (%u); trying again in %u s", failures, wait + 1);
+    ESP_LOGE(TAG, "a deferred reset didn't go through (%u); trying again in %u heartbeat ticks", failures, wait + 1);
 }
 
 static void reset_default_vm_with_gate_held(void) {

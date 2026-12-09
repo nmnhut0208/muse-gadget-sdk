@@ -85,6 +85,7 @@ static int s_gate_yields_after = -1, s_cancel_calls, s_gate_waits;
 static int s_other_takes_over_after = -1;   /* cancels after which another operation has the gate */
 static bool s_cancel_seen_set;
 static atomic_int s_join_cancels;
+static atomic_bool s_boot_unpair_pending;   /* a boot's unpair that couldn't finish yet */
 static atomic_bool s_background_join;
 static void wifi_mgr_cancel_join(void) {
     s_cancel_calls++;
@@ -318,6 +319,11 @@ int main(int argc, char **argv) {
         assert(strcmp(joined, "home") == 0 && s_remembered_hidden == -1);
         break;
     }
+    case 19:   /* a boot's unpair still to finish: none of the last owner's networks is scanned for or joined */
+        atomic_store(&s_boot_unpair_pending, true);
+        assert(run(-60, true, -60, true) == APP_WIFI_BUSY);
+        assert(s_scans == 0 && s_connects == 0);
+        break;
     default: return 2;
     }
     return 0;
@@ -410,6 +416,9 @@ class WifiRejoinShortcut(unittest.TestCase):
 
     def test_network_missing_from_the_boot_scan_stays_visible(self):
         self.run_case(18)
+
+    def test_no_join_while_a_boot_unpair_is_still_to_finish(self):
+        self.run_case(19)
 
 
 if __name__ == "__main__":

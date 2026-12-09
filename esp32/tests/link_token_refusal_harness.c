@@ -125,9 +125,10 @@ esp_err_t nvs_set_str(nvs_handle_t h, const char *key, const char *value) {
     return ESP_OK;
 }
 static const char *s_erase_fail_key;   // an erase of this key fails
+static bool s_erases_fail;             // every erase fails
 esp_err_t nvs_erase_key(nvs_handle_t h, const char *key) {
     (void)h;
-    if (s_erase_fail_key && strcmp(key, s_erase_fail_key) == 0) return ESP_FAIL;
+    if (s_erases_fail || (s_erase_fail_key && strcmp(key, s_erase_fail_key) == 0)) return ESP_FAIL;
     int i = nvs_find(key);
     if (i < 0) return ESP_ERR_NVS_NOT_FOUND;
     s_nvs[i].used = false;
@@ -827,12 +828,12 @@ static void a_reset_whose_record_stays_restarts(void) {
     boot();
     CHECK(!has("owner_reset") && !s_boot_setup_complete, "boot didn't finish the reset");
     expect_wifi_gone("a reset whose record stayed");
-    // Its record stored, then its first erase failed (the tokens still there): boot finishes it all the same.
+    // Its record stored, then every erase failed (the tokens still there): boot finishes it all the same.
     paired_device();
     reset_counters();
-    s_erase_fail_key = "access_token";
+    s_erases_fail = true;
     on_unpair();
-    s_erase_fail_key = NULL;
+    s_erases_fail = false;
     CHECK(has("owner_reset") && has("access_token") && s_restarts == 1, "a reset with its record stored didn't restart");
     boot();
     CHECK(!has("owner_reset") && !s_boot_setup_complete, "boot didn't finish the recorded reset");
@@ -902,18 +903,79 @@ static void a_boot_whose_unpair_keeps_failing_never_loops(void) {
     CHECK(config_resume_owner_reset(), "restart");
 }
 
-// A boot's unpair that took nothing (its first erase failed, the tokens still there): the setup stays and writes open
-// again, no restart, nothing queued.
-static void a_boot_unpair_that_took_nothing_reopens_writes(void) {
+// A boot's unpair (here of credentials with no node id) that took nothing (every erase failed): the setup stays whole
+// and writes open again, no restart, nothing queued. One whose first erase failed but whose next ones went through
+// took part: writes stay held and the app task finishes it, never a restart for the failure.
+static void a_boot_unpair_counts_what_it_erased(void) {
     paired_device();
-    for (size_t i = 0; i < sizeof(WIFI_KEYS) / sizeof(WIFI_KEYS[0]); i++) (void)config_erase_key(WIFI_KEYS[i]);
+    CHECK(config_erase_key("node_id"), "fixture: set up before ids were stored");   // a boot unpair (#575's)
+    CHECK(config_resume_owner_reset(), "fixture boot");
+    reset_counters();
+    s_erases_fail = true;
+    boot();
+    s_erases_fail = false;
+    CHECK(has("access_token") && has("refresh_token") && has("username"), "fixture: nothing erased");
+    CHECK(s_boot_setup_complete && s_restarts == 0, "a boot's unpair that took nothing went on");
+    CHECK(!atomic_load(&s_boot_unpair_pending), "a boot's unpair that took nothing was queued");
+    CHECK(config_set_str("username", "still-open"), "writes held after a boot's unpair that took nothing");
+
+    paired_device();
+    CHECK(config_erase_key("node_id"), "fixture: set up before ids were stored");   // a boot unpair (#575's)
+    CHECK(config_resume_owner_reset(), "fixture boot");
     reset_counters();
     s_erase_fail_key = "access_token";
     boot();
+    CHECK(has("access_token") && !has("refresh_token"), "fixture: part of it erased");
+    CHECK(s_restarts == 0 && atomic_load(&s_boot_unpair_pending), "a boot's unpair that took part not handed on");
+    CHECK(!config_set_str("username", "held"), "writes open after a boot's unpair that took part");
     s_erase_fail_key = NULL;
-    CHECK(has("access_token") && s_boot_setup_complete && s_restarts == 0, "a boot's unpair that took nothing went on");
-    CHECK(!atomic_load(&s_boot_unpair_pending), "a boot's unpair that took nothing was queued");
-    CHECK(config_set_str("username", "still-open"), "writes held after a boot's unpair that took nothing");
+    for (int i = 0; i < 70 && s_restarts == 0; i++) app_tick();
+    expect_pairing_gone("a boot's unpair that took part, finished");
+    CHECK(s_restarts == 1, "the boot's unpair didn't finish once it could");
+    CHECK(config_resume_owner_reset(), "restart");
+}
+
+// A factory reset on an unpaired gadget (its tokens long gone) whose record can't be written: nothing of it took, so
+// it's tried again, never a restart that would lose it (the next boot would keep the networks).
+static void a_reset_that_took_nothing_on_an_unpaired_gadget_is_never_lost(void) {
+    paired_device();
+    CHECK(config_erase_key("access_token") && config_erase_key("refresh_token") && config_erase_key("setup_complete"),
+          "fixture: unpaired, its networks saved");
+    CHECK(config_resume_owner_reset(), "fixture boot");
+    reset_counters();
+    atomic_store(&s_setup_reset_pending, true);
+    s_nvs_fail_key = "owner_reset";
+    app_tick();
+    CHECK(s_restarts == 0 && atomic_load(&s_setup_reset_pending), "a factory reset that took nothing restarted (lost)");
+    s_nvs_fail_key = NULL;
+    for (int i = 0; i < 70 && s_restarts == 0; i++) app_tick();
+    expect_wifi_gone("a factory reset, tried again");
+    CHECK(s_restarts == 1, "the retried factory reset didn't finish");
+    CHECK(config_resume_owner_reset(), "restart");
+}
+
+// A revoked token's deferred unpair whose check of the pair stored now can't read it: never an erase it can't check;
+// tried again, and the pair refreshed since stays.
+static void a_revoked_unpair_never_erases_a_pair_it_cant_read(void) {
+    vm_info_t vms[1];
+    paired_device();
+    reset_counters();
+    s_wipe_unrecorded = true;
+    s_fetch_rc = VM_API_ERR_AUTH;
+    s_refresh_rc = VM_API_ERR_REVOKED;
+    CHECK(fetch_vms_with_refresh_with_gate_held(vms, 1) == VM_API_ERR_AUTH, "fetch rc");
+    s_fetch_rc = s_refresh_rc = 0;
+    s_wipe_unrecorded = false;
+    CHECK(config_set_token_pair("access-session", "refresh-session", 0), "the device session stores a refreshed pair");
+    s_read_fails = "refresh_token";
+    s_read_fails_times = 1;
+    app_tick();
+    s_read_fails = NULL;
+    CHECK(!strcmp(value_of("refresh_token"), "refresh-session"), "a pair the unpair couldn't read was erased");
+    CHECK(s_restarts == 0 && atomic_load(&s_token_revoked_reset_pending), "an unpair it couldn't check not tried again");
+    for (int i = 0; i < 70 && atomic_load(&s_token_revoked_reset_pending); i++) app_tick();
+    CHECK(!strcmp(value_of("refresh_token"), "refresh-session") && s_restarts == 0, "the refreshed pair erased");
+    CHECK(config_set_str("username", "still-open"), "writes held for a pair that stays");
 }
 
 // A server unpair whose reset record can't be written: nothing of it took, so it's tried again, never a restart that
@@ -1915,7 +1977,9 @@ int main(void) {
     a_server_unpair_that_failed_is_tried_again();
     a_boot_whose_unpair_keeps_failing_never_loops();
     a_server_unpair_that_took_nothing_is_never_lost();
-    a_boot_unpair_that_took_nothing_reopens_writes();
+    a_boot_unpair_counts_what_it_erased();
+    a_reset_that_took_nothing_on_an_unpaired_gadget_is_never_lost();
+    a_revoked_unpair_never_erases_a_pair_it_cant_read();
     a_revoked_unpair_leaves_a_refreshed_pair();
     a_held_gadgets_deferred_unpair_keeps_trying();
     an_older_firmwares_unpair_cut_short_forgets_wifi();
