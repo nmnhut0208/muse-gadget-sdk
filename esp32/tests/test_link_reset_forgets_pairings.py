@@ -235,20 +235,35 @@ static int ble_store_clear(void) {
     nbonds = 0;
     return 0;
 }
-static esp_err_t nvs_open(const char *ns, nvs_open_mode_t mode, nvs_handle_t *h) { (void)ns; (void)mode; *h = 1; return ESP_OK; }
+static int open_fails;   /* the next opens that fail */
+static esp_err_t nvs_open(const char *ns, nvs_open_mode_t mode, nvs_handle_t *h) {
+    (void)ns; (void)mode;
+    if (open_fails > 0) { open_fails--; return 0x1105; }
+    *h = 1;
+    return ESP_OK;
+}
+/* rpa_rec_0 in NVS only, a blob NimBLE couldn't load at boot (so no RAM copy): 1 a read error, 2 shorter than a
+ * record, 3 longer. The namespace erase takes it. */
+static int corrupt0;
 static esp_err_t nvs_erase_all(nvs_handle_t h) {
     (void)h;
     if (nvs_fails) return 0x1105;
     nvs_bonds = 0;
+    corrupt0 = 0;
     return ESP_OK;
 }
 static esp_err_t nvs_commit(nvs_handle_t h) { (void)h; return ESP_OK; }
 static void nvs_close(nvs_handle_t h) { (void)h; }
-static bool addr_read_fails;
 static esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t *len) {
     (void)h;
-    if (addr_read_fails) return 0x1105;
     int i = -1;
+    if (sscanf(key, "rpa_rec_%d", &i) == 1 && i == 0 && corrupt0) {
+        if (corrupt0 == 1) return 0x1105;           /* a read error */
+        if (corrupt0 == 3) return 0x110c;           /* ESP_ERR_NVS_INVALID_LENGTH: longer than a record */
+        memset(out, 0x5a, *len - 3);                /* shorter than a record */
+        *len -= 3;
+        return ESP_OK;
+    }
     if (sscanf(key, "rpa_rec_%d", &i) != 1 || i < 0 || i > 4 || !addr_used[i]) return ESP_ERR_NVS_NOT_FOUND;
     memcpy(out, &addr_rec[i], sizeof(addr_rec[i]));
     *len = sizeof(addr_rec[i]);
@@ -316,11 +331,15 @@ int main(void) {
     addr_delete_fails = true;   /* one that couldn't go: false, and the caller forgets them all */
     assert(!ble_server_forget_bonds_but_connected());
     addr_delete_fails = false;
-    set_bonds();
-    set_addr_records();
-    addr_read_fails = true;   /* one it couldn't read may be an earlier phone's: false too */
-    assert(!ble_server_forget_bonds_but_connected());
-    addr_read_fails = false;
+    /* A blob it can't read (a read error, the wrong length either way) has no RAM copy: taken as gone, the earlier
+     * phones' readable records go, the new phone's stays. */
+    for (int mode = 1; mode <= 3; mode++) {
+        set_bonds();
+        set_addr_records();
+        corrupt0 = mode;
+        assert(ble_server_forget_bonds_but_connected() && nbonds == 1 && addr_records() == 1 && addr_used[2]);
+        corrupt0 = 0;
+    }
 #endif
     /* An image keeping its bonds in RAM leaves no earlier image's in NVS either; one keeping them there just did. */
     assert(nvs_bonds == (CONFIG_BT_NIMBLE_NVS_PERSIST ? 2 : 0));
@@ -395,14 +414,40 @@ int main(void) {
     set_bonds();
     set_addr_records();
     assert(ble_server_forget_bonds() && nbonds == 0 && addr_records() == (CONFIG_BT_NIMBLE_NVS_PERSIST ? 0 : 3));
-    /* A record it can't read: nothing more goes, so the namespace still names them for the next try. */
+    /* A blob NimBLE can't read (a read error, the wrong length either way), rpa_rec_0 here, never blocks forgetting
+     * them all: the readable records go through the store, then the store and the namespace, which takes it. Every
+     * owner change after goes through too, keeping the new phone's bond or none. */
+    for (int mode = 1; mode <= 3; mode++) {
+        for (int again = 0; again < 2; again++) {
+            set_bonds();
+            set_addr_records();
+            nvs_bonds = 3;
+            corrupt0 = mode;
+            assert(ble_server_forget_bonds() && nbonds == 0 && nvs_bonds == 0 && !corrupt0);
+            assert(addr_records() == (CONFIG_BT_NIMBLE_NVS_PERSIST ? 0 : 3));
+        }
+        set_bonds();
+        set_addr_records();
+        corrupt0 = mode;
+        assert(owner_change_forget("t", true, true) && nbonds == 1 && bonds[0].val[0] == 0xB);
+        assert(forget_owner_live(false) && nbonds == 0 && !corrupt0);
+    }
+    /* A readable record that can't be deleted: false, but the store and the namespace still go. */
     set_bonds();
     set_addr_records();
-    nvs_bonds = 2;
-    addr_read_fails = true;
+    nvs_bonds = 3;
+    addr_delete_fails = true;
     bool forgot = ble_server_forget_bonds();
-    addr_read_fails = false;
-    assert(CONFIG_BT_NIMBLE_NVS_PERSIST ? (!forgot && nvs_bonds == 2 && addr_records() == 3 && nbonds == 3) : forgot);
+    addr_delete_fails = false;
+    assert(forgot == !CONFIG_BT_NIMBLE_NVS_PERSIST && nbonds == 0 && nvs_bonds == 0);
+#if CONFIG_BT_NIMBLE_NVS_PERSIST
+    /* The namespace couldn't be opened to list the records (once): the erase decides, and it went. */
+    set_bonds();
+    nvs_bonds = 3;
+    open_fails = 1;
+    assert(ble_server_forget_bonds() && nbonds == 0 && nvs_bonds == 0);
+    open_fails = 0;
+#endif
     nbonds = 0;
     nvs_bonds = 1;
     nvs_fails = true;   /* that erase failed: not forgotten */
