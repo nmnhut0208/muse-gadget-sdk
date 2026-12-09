@@ -3074,10 +3074,15 @@ static bool reset_setup_with_gate_held(const char *source,
         ui_set_status("error_storage");
         led_status_set_state(LED_STATE_ERROR);
         ble_server_send_status("error_storage");
-        // A step after the pairing's own erase failed (its reset record's, say): the pairing is gone (its setup
-        // marker, which goes last, reads back absent) and writes are held, so the caller restarts and boot finishes
-        // the rest.
-        if (erased) *erased = !config_setup_complete_or_unreadable();
+        // The pairing's tokens gone (a later step failed: its networks', its reset record's), or writes held by the
+        // reset (config_is_provisioned() reads false for both): only a restart reopens them, so the caller restarts
+        // and boot finishes the rest. A crash report goes now, as below.
+        if (!config_is_provisioned()) {
+            if (erased) *erased = true;
+#if CONFIG_HOMEHUB_ERROR_REPORT
+            if (scope != SETUP_RESET_KEEP_DEVICE_KEY) error_report_discard();
+#endif
+        }
         return false;
     }
     if (erased) *erased = true;
@@ -3109,20 +3114,30 @@ static bool reset_setup_with_gate_held(const char *source,
 // A boot that finds an owner change a power cut stopped (an unpair cut short, a setup with no saved Wi-Fi or no
 // proof key) finishes it as an unpair does: the last owner's data and networks recorded before the pairing's erase
 // (config_unpair(): the saved Wi-Fi with it, the device key kept), then, once that erase is verified, their passcode,
-// face and bonded phones, and a restart. False: the wipe wasn't recorded or the erase not verified, so the setup
-// stays for the next boot.
+// face and bonded phones, and a restart. Config writes are held from the erase to that restart, as a revoked token's
+// unpair holds them (config_unpair_until_restart()): nothing already running at boot (the SDK-token console's network
+// save, say) puts a network back after it, and a write already inside NVS is waited for. False: the wipe wasn't
+// recorded or the erase not verified; the setup stays for the next boot (writes reopened while it's whole, else a
+// restart).
 static bool boot_forget_owner(const char *why) {
     if (!owner_data_forget_making_room(why, true, false)) {
         ESP_LOGE(TAG, "%s: the owner data wipe wasn't recorded; the setup stays", why);
         return false;
     }
-    if (!config_unpair()) {
+    bool erased = config_unpair_until_restart();
+    for (int i = 0; !erased && config_writers_active() && i < 50; i++) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        erased = config_unpair_until_restart();
+    }
+    if (!erased) {
         ESP_LOGE(TAG, "%s: setup deletion could not be verified", why);
+        if (config_is_provisioned() && config_resume_owner_reset()) return false;   // nothing gone: writes open again
+        restart_after_setup_reset();   // part of it gone, writes held: the next boot tries again
         return false;
     }
     if (!passcode_forget(why)) ESP_LOGE(TAG, "%s: the last owner's passcode or face wasn't erased", why);
     if (!forget_owner_live(false)) ESP_LOGE(TAG, "%s: the last owner's bonded phones weren't erased", why);
-    if (owner_data_restart_owed()) restart_after_setup_reset();   // nothing of the last owner's in RAM for the next
+    restart_after_setup_reset();   // writes held until it, and nothing of the last owner's in RAM for the next
     return true;
 }
 
@@ -3522,8 +3537,8 @@ static bool reset_setup_from_control(const char *source,
 // it refused: a setup committed since (s_setup_gen) has a pair it never refused, which stays. One that didn't go
 // through (a config write admitted before a hold still under way, which it never erases under, or a storage error)
 // stays queued, with every request it covered, for the next tick, up to DEFERRED_RESET_TRIES. Past that, a gadget
-// whose pairing is already gone restarts (writes are held until then, and boot finishes the rest); one still paired
-// keeps its pairing (a revoked token's next refusal, at the latest the next boot's, asks again).
+// whose tokens are already gone, or whose writes are held, restarts (only that reopens them, and boot finishes the
+// rest); one still paired with writes open keeps its pairing (a revoked token's next refusal asks again).
 static void run_deferred_resets(void) {
     enum { DEFERRED_RESET_TRIES = 30 };
     static unsigned tries;
@@ -3552,7 +3567,7 @@ static void run_deferred_resets(void) {
         return;
     }
     tries = 0;
-    if (config_setup_complete_or_unreadable()) {
+    if (config_is_provisioned() && !config_writes_held()) {
         ESP_LOGE(TAG, "a deferred reset didn't go through; the pairing stays");
         return;
     }
@@ -3640,11 +3655,22 @@ static cJSON *queue_ws_control(ws_control_action_t action, char *url) {
         if (!owner_data_forget_making_room("server unpair", true, false)) {   // before the pairing's erase, as a reset does
             operation_gate_give();
             free_ws_control_args(args);
+            atomic_store_explicit(&s_unpair_pending, true, memory_order_release);   // the app task tries again
             return command_error("storage_error", "failed to record the owner data wipe");
         }
         if (!clear_setup_credentials(SETUP_RESET_UNPAIR)) {
-            operation_gate_give();
             free_ws_control_args(args);
+            if (!config_is_provisioned()) {
+                // As reset_setup_with_gate_held(): the tokens gone or writes held, so a restart (the gate kept), and
+                // boot finishes the rest; a crash report goes first.
+#if CONFIG_HOMEHUB_ERROR_REPORT
+                error_report_discard();
+#endif
+                restart_after_setup_reset();
+            } else {
+                operation_gate_give();
+                atomic_store_explicit(&s_unpair_pending, true, memory_order_release);   // the app task tries again
+            }
             return command_error("storage_error",
                                  "failed to clear setup credentials");
         }
@@ -5243,7 +5269,9 @@ static void on_device_auth_failure(noise_device_key_auth_result_t result) {
 static void ws_unpaired_task(void *arg) {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(300));
-    reset_setup_from_control("server unpair (node.unpaired)", SETUP_RESET_UNPAIR);
+    if (!reset_setup_from_control("server unpair (node.unpaired)", SETUP_RESET_UNPAIR)) {
+        atomic_store_explicit(&s_unpair_pending, true, memory_order_release);   // not erased: the app task tries again
+    }
     stack_monitor_record(NULL);
     vTaskDelete(NULL);
 }

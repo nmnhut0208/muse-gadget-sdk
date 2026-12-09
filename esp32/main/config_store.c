@@ -643,6 +643,10 @@ bool config_writers_active(void) {
     return atomic_load(&s_config_writers) != 0;
 }
 
+bool config_writes_held(void) {
+    return atomic_load(&s_owner_reset_reboot_required) || atomic_load(&s_owner_reset_blocked);
+}
+
 bool config_resume_owner_reset(void) {
     return config_resume_owner_reset_forgetting(NULL);
 }
@@ -697,11 +701,11 @@ static bool begin_owner_reset(owner_reset_t requested) {
     if (err == ESP_ERR_NVS_NOT_ENOUGH_SPACE && config_make_room_for_reset(scope == OWNER_RESET_FORGET_WIFI)) {
         err = write_str(OWNER_RESET_KEY, value);   // still no room: no reset, and nothing it guards has gone
     }
+    if (err == ESP_OK) s_written_scope = scope;   // written, whether or not it reads back now
     char stored[16];
     if (err != ESP_OK || read_owner_reset_into(stored, sizeof(stored)) == OWNER_RESET_ERROR || strcmp(stored, value) != 0) {
         return false;
     }
-    s_written_scope = scope;
     if (!finish_owner_reset(scope)) return false;
     s_written_scope = OWNER_RESET_NONE;
     return true;

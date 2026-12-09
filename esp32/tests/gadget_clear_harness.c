@@ -115,7 +115,7 @@ static void led_status_set_state(led_state_t state) { (void)state; }
 static void ble_server_send_status(const char *status) { (void)status; }
 static void finish_setup_reset_with_gate_held(void) {}
 static void muse_settings_factory_reset(void) {}
-static bool config_setup_complete_or_unreadable(void) { return true; }   /* a failed erase leaves the setup */
+static bool config_is_provisioned(void) { return true; }   /* a failed erase leaves the pairing */
 #include "app_reset.inc"
 #else
 static bool reset_setup_with_gate_held(const char *source, setup_reset_scope_t scope, bool *erased) {

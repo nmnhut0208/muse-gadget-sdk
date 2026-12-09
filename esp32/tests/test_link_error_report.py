@@ -163,6 +163,7 @@ def _function(source: str, signature: str) -> str:
 # result is set per case.
 RESET_FAKES = r"""
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #define CONFIG_HOMEHUB_ERROR_REPORT 1
@@ -177,8 +178,10 @@ typedef struct cJSON cJSON;
 static const char *TAG = "test";
 static bool s_report, s_wipe_ok, s_links_ok, s_task_ok;
 static int s_restarts;
-/* A failed erase leaves the setup (its marker read back). */
-static bool config_setup_complete_or_unreadable(void) { return !s_wipe_ok; }
+/* A failed erase leaves the pairing's tokens, unless it failed after them (s_tokens_gone). */
+static bool s_tokens_gone;
+static bool config_is_provisioned(void) { return !s_tokens_gone; }
+static atomic_bool s_unpair_pending __attribute__((unused));   /* device.unpair hands a failed one to the app task */
 static void setup_stage_set(const char *s) { (void)s; }
 /* Every unpair forgets the Wi-Fi driver's and Muse's copies of the network too (forget_wifi). */
 static bool owner_data_forget_making_room(const char *s, bool forget_wifi, bool b) { (void)s; (void)b; assert(forget_wifi); return true; }
@@ -240,6 +243,11 @@ int main(void) {
     assert(!kept(SETUP_RESET_UNPAIR, true, false));          /* an unpair whose bonds weren't erased */
     assert(kept(SETUP_RESET_KEEP_DEVICE_KEY, true, true));   /* a refused token: the same owner */
     assert(kept(SETUP_RESET_UNPAIR, false, true));           /* nothing erased: still paired */
+    /* The tokens erased, a later step failed (the networks', the reset record's): gone before the restart. */
+    s_tokens_gone = true;
+    assert(!kept(SETUP_RESET_UNPAIR, false, true));
+    assert(kept(SETUP_RESET_KEEP_DEVICE_KEY, false, true));  /* a refused token's: the same owner */
+    s_tokens_gone = false;
     return 0;
 }
 """)
@@ -258,6 +266,13 @@ int main(void) {
     assert(!kept(WS_CONTROL_UNPAIR, true, true, false));     /* no worker: restarts */
     assert(s_restarts == 1);
     assert(kept(WS_CONTROL_UNPAIR, false, true, true));      /* nothing erased: still paired */
+    assert(s_restarts == 0 && atomic_load(&s_unpair_pending));   /* the app task tries it again */
+    atomic_store(&s_unpair_pending, false);
+    /* The tokens erased, a later step failed: gone before the restart (writes are held until it). */
+    s_tokens_gone = true;
+    assert(!kept(WS_CONTROL_UNPAIR, false, true, true));
+    assert(s_restarts == 1 && !atomic_load(&s_unpair_pending));
+    s_tokens_gone = false;
     assert(kept(WS_CONTROL_SET_VM, true, true, true));       /* not an unpair */
     return 0;
 }

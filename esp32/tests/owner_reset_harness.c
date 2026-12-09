@@ -129,9 +129,15 @@ void nvs_close(nvs_handle_t h) {
     (void)h;
     pending_key[0] = pending_value[0] = 0;
 }
+static const char *read_fail_key;   /* a read of this key fails read_fail times, after read_skip reads */
+static int read_skip, read_fail;
 esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *len) {
     (void)h;
     if (fault('r')) return ESP_FAIL;
+    if (read_fail_key && !strcmp(key, read_fail_key)) {
+        if (read_skip > 0) --read_skip;
+        else if (read_fail > 0) { --read_fail; return ESP_FAIL; }
+    }
     entry_t *e = lookup(key);
     if (!e) return ESP_ERR_NVS_NOT_FOUND;
     size_t n = strlen(e->value) + 1;
@@ -504,6 +510,16 @@ static void scope_and_unauthenticated_cleanup(void) {
     atomic_store(&s_config_writers, 1);
     CHECK(!config_clear_failed_setup());
     atomic_store(&s_config_writers, 0);
+    CHECK(config_clear_failed_setup());
+    complete();
+    CHECK(!atomic_load(&s_owner_reset_reboot_required));
+    // A failed setup's record written but not read back that once: tried again, still a failed setup's.
+    fixture(false, false);
+    read_fail_key = "owner_reset";
+    read_skip = 1;   /* the read before the write */
+    read_fail = 1;   /* the read-back */
+    CHECK(!config_clear_failed_setup());
+    read_fail_key = NULL;
     CHECK(config_clear_failed_setup());
     complete();
     CHECK(!atomic_load(&s_owner_reset_reboot_required));

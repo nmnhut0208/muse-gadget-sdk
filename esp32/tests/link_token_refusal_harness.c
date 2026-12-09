@@ -423,7 +423,8 @@ static bool s_late_after_disconnect;
 static bool owner_data_forget_late(bool bonds) { s_late_after_disconnect = bonds && s_disconnects > 0; return true; }
 static bool owner_data_short_of_room(void) { return s_wipe_full || (s_wipe_needs_room && has("refresh_token")); }
 // Any forget this run: a restart before a new owner (owner_data.h).
-static bool owner_data_restart_owed(void) { return s_owner_wipes > 0; }
+static bool s_restart_not_owed;   // the forget left nothing in RAM to restart for
+static bool owner_data_restart_owed(void) { return s_owner_wipes > 0 && !s_restart_not_owed; }
 // A late part a power cut stopped once the pairing had gone (owner_data_late_owed()).
 static bool s_late_owed;
 static bool owner_data_late_owed(void) { return s_late_owed; }
@@ -818,6 +819,79 @@ static void a_reset_whose_record_stays_restarts(void) {
     boot();
     CHECK(!has("owner_reset") && !s_boot_setup_complete, "boot didn't finish the reset");
     expect_wifi_gone("a reset whose record stayed");
+}
+
+// A boot finishing an unpair holds config writes until its restart: a writer already running at boot (the SDK-token
+// console's network save, say) can't put a network back after the erase.
+static void a_boot_unpair_holds_writes_until_its_restart(void) {
+    paired_device();
+    CHECK(config_erase_key("access_token") && config_erase_key("refresh_token"), "fixture");   // an unpair cut short
+    reset_counters();
+    s_restart_not_owed = true;   // nothing in RAM to restart for: the held writes are reason enough
+    boot();
+    s_restart_not_owed = false;
+    expect_pairing_gone("a boot finishing an unpair");
+    expect_wifi_gone("a boot finishing an unpair");
+    CHECK(!config_set_str("ssid", "home"), "a network saved after a boot's unpair, before its restart");
+    CHECK(s_restarts == 1, "a boot's unpair didn't restart");
+    CHECK(config_resume_owner_reset(), "restart");
+}
+
+// A server unpair (node.unpaired) that couldn't erase yet is handed to the app task, never dropped.
+static void a_server_unpair_that_failed_is_tried_again(void) {
+    paired_device();
+    reset_counters();
+    s_wipe_unrecorded = true;
+    ws_unpaired_task(NULL);
+    s_wipe_unrecorded = false;
+    CHECK(has("setup_complete") && atomic_load(&s_unpair_pending), "a failed server unpair was dropped");
+    app_tick();
+    expect_pairing_gone("a server unpair, tried again");
+    expect_wifi_gone("a server unpair, tried again");
+    CHECK(s_restarts == 1, "the retried server unpair didn't restart");
+    CHECK(config_resume_owner_reset(), "restart");
+}
+
+// A revoked token's unpair whose networks' erase keeps failing: the tokens are gone, so the gadget restarts (writes
+// are held until then) rather than wait with no token left to be refused again.
+static void a_revoked_unpair_without_its_tokens_restarts(void) {
+    vm_info_t vms[1];
+    paired_device();
+    reset_counters();
+    s_erase_fail_key = "ssid";
+    s_fetch_rc = VM_API_ERR_AUTH;
+    s_refresh_rc = VM_API_ERR_REVOKED;
+    CHECK(fetch_vms_with_refresh_with_gate_held(vms, 1) == VM_API_ERR_AUTH, "fetch rc");
+    s_fetch_rc = s_refresh_rc = 0;
+    CHECK(!has("access_token") && !has("refresh_token") && has("setup_complete"), "fixture: tokens gone, marker left");
+    for (int i = 0; i < 40 && s_restarts == 0; i++) app_tick();
+    s_erase_fail_key = NULL;
+    CHECK(s_restarts == 1, "the tokens gone, writes held, and no restart");
+    CHECK(config_resume_owner_reset(), "restart");
+}
+
+// A revoked token's unpair that a write held off (its writes held, its tokens still there), whose deferred part then
+// keeps failing: writes stay held, so the gadget restarts in the end (the next boot refuses the token again) rather
+// than stay unable to save anything.
+static void revoke_during_a_write(void) {
+    vm_info_t vms[1];
+    s_fetch_rc = VM_API_ERR_AUTH;
+    s_refresh_rc = VM_API_ERR_REVOKED;
+    CHECK(fetch_vms_with_refresh_with_gate_held(vms, 1) == VM_API_ERR_AUTH, "fetch rc");
+    s_fetch_rc = s_refresh_rc = 0;
+}
+static void a_held_gadget_whose_deferred_unpair_gives_up_restarts(void) {
+    paired_device();
+    reset_counters();
+    s_on_set_key = "wifi_others";
+    s_on_set = revoke_during_a_write;
+    CHECK(config_set_str("wifi_others", "[]"), "the write admitted before the hold lands");
+    CHECK(has("access_token") && !config_set_str("ssid", "home"), "fixture: tokens kept, writes held");
+    s_wipe_unrecorded = true;   // the deferred part keeps failing
+    for (int i = 0; i < 40; i++) app_tick();
+    s_wipe_unrecorded = false;
+    CHECK(s_restarts == 1, "writes held for good, and no restart: %d", s_restarts);
+    CHECK(config_resume_owner_reset(), "restart");
 }
 
 // A deferred unpair that fails is queued again, not dropped; one that keeps failing once the pairing is gone (a
@@ -1748,6 +1822,10 @@ int main(void) {
     a_revoked_unpair_never_erases_a_newer_pair();
     a_reset_whose_record_stays_restarts();
     a_deferred_reset_is_never_lost();
+    a_boot_unpair_holds_writes_until_its_restart();
+    a_server_unpair_that_failed_is_tried_again();
+    a_revoked_unpair_without_its_tokens_restarts();
+    a_held_gadget_whose_deferred_unpair_gives_up_restarts();
     an_older_firmwares_unpair_cut_short_forgets_wifi();
     revoked_mint_unpairs_and_forgets_wifi();
     refused_refresh_keeps_everything_and_backs_off();

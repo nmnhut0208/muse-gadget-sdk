@@ -717,7 +717,8 @@ and a boot that finds that cut short on an unpaired gadget finishes it. A boot
 that finds an unpair cut short finishes it the same way. Every unpair and reset
 also forgets the saved Wi-Fi with the pairing, whichever path started it (the
 BLE `unpair`, the Muse removing the device, a revoked device token, the reset
-hold, menu or token proof clear, and a boot that finishes one): Link's networks
+hold, menu or token proof clear, and a boot that finishes one, which holds config
+writes until its restart as a revoked token's unpair does): Link's networks
 (names, passwords, the other known ones, a Wi-Fi trial's records), the Wi-Fi
 driver's and Muse's own copies, and the live connection, which drops with no
 reconnect before the restart (`tests/test_link_token_refusal.py`,

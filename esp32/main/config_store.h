@@ -147,6 +147,9 @@ bool config_clear_failed_setup(void);
 bool config_unpair_until_restart(void);
 // A config write is under way (admitted before a hold, not yet done).
 bool config_writers_active(void);
+// Config writes are held (an owner reset under way or failed, or one that
+// waits for its restart): only a restart reopens them.
+bool config_writes_held(void);
 
 // Resume an interrupted owner reset as an unpair (every record: Wi-Fi too). Call immediately
 // after config_store_init(), before WiFi, identity or any credential consumer.
