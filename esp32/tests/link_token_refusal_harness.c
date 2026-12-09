@@ -87,9 +87,13 @@ esp_err_t nvs_open(const char *ns, nvs_open_mode_t mode, nvs_handle_t *out) {
 }
 void nvs_close(nvs_handle_t h) { (void)h; }
 static const char *s_read_fails;   // reading this key fails: it's there, but can't be read
+static int s_read_fails_times;     // ...only this many reads, then it reads (0: every read fails)
 esp_err_t nvs_get_str(nvs_handle_t h, const char *key, char *out, size_t *len) {
     (void)h;
-    if (s_read_fails && !strcmp(key, s_read_fails)) return ESP_FAIL;
+    if (s_read_fails && !strcmp(key, s_read_fails) && s_read_fails_times >= 0) {
+        if (s_read_fails_times > 0 && --s_read_fails_times == 0) s_read_fails_times = -1;
+        return ESP_FAIL;
+    }
     int i = nvs_find(key);
     if (i < 0) return ESP_ERR_NVS_NOT_FOUND;
     size_t need = strlen(s_nvs[i].value) + 1;
@@ -374,7 +378,8 @@ static void pair_lock_give(void) {}
 // The passcode, face and the rest of the owner wipe's late part go once the pairing's erase is verified
 // (passcode_forget in app.c; their erase is owner_data_forget_late, tests/test_owner_data.py): counted here.
 static int s_passcode_forgets;
-static bool passcode_forget(const char *why) { (void)why; s_passcode_forgets++; return true; }
+static bool s_passcode_fails;
+static bool passcode_forget(const char *why) { (void)why; s_passcode_forgets++; return !s_passcode_fails; }
 // Every unpair and reset also clears the bonded phones and what the owner left in RAM (forget_owner_live in app.c,
 // its own test test_link_reset_forgets_pairings.py): counted here.
 static int s_owner_forgets;
@@ -705,6 +710,25 @@ static void revoked_refresh_unpairs_and_forgets_wifi(void) {
     CHECK(has("setup_complete") && !strcmp(value_of("refresh_token"), "refresh-new"),
           "re-pair did not take");
     expect_wifi_kept("re-pair after revocation");
+}
+
+// While a re-setup's prompt is open the stored token is still the committed pairing's: its refusal unpairs it as any
+// revoked token does (its networks with it, writes held until the restart) and hands the rest to the app task, never
+// to a setup that may not run.
+static void revoked_behind_a_resetup_prompt(void) {
+    vm_info_t vms[1];
+    paired_device();
+    s_setup_stage = "confirm";
+    s_fetch_rc = VM_API_ERR_AUTH;
+    s_refresh_rc = VM_API_ERR_REVOKED;
+    CHECK(fetch_vms_with_refresh_with_gate_held(vms, 1) == VM_API_ERR_AUTH, "fetch rc");
+    expect_pairing_gone("refresh revoked behind a re-setup prompt");
+    expect_wifi_gone("refresh revoked behind a re-setup prompt");
+    CHECK(s_wifi_copy_forgets == 1, "a revoked pairing behind a prompt kept the Wi-Fi copies");
+    CHECK(atomic_load(&s_token_revoked_reset_pending), "a revoked pairing behind a prompt left to a setup");
+    CHECK(!config_set_str("ssid", "home"), "a network saved after a revoked token's unpair (prompt)");
+    atomic_store(&s_token_revoked_reset_pending, false);
+    s_setup_stage = "done";
 }
 
 static void revoked_mint_unpairs_and_forgets_wifi(void) {
@@ -1137,6 +1161,15 @@ static void explicit_unpairs_forget_wifi(void) {
     expect_pairing_gone("BLE unpair");
     expect_wifi_gone("BLE unpair");
 
+    // The passcode, face or bonds not erased once the pairing has gone: an error, and a restart all the same (writes
+    // are held until then), so the gadget comes back unpaired, ready to be set up, and that boot finishes the rest.
+    paired_device();
+    s_passcode_fails = true;
+    on_unpair();
+    s_passcode_fails = false;
+    CHECK(!strcmp(s_status, "error_storage") && s_restarts == 1, "a late clean-up error left the gadget frozen");
+    expect_pairing_gone("BLE unpair, late clean-up error");
+
     // A token-only gadget's mark that it skipped Wi-Fi goes with the pairing and the Wi-Fi saved since, and the boot
     // after its restart opens pairing with nothing left.
     paired_device();
@@ -1397,14 +1430,20 @@ static void reboot_handles_each_state(void) {
     CHECK(s_wifi_copy_forgets == 1, "unpaired without Wi-Fi, the Wi-Fi driver's or Muse's copy kept");
     CHECK(s_owner_wipes == 1 && s_wipe_asked_paired, "unpaired without Wi-Fi, the owner's apps and files kept");
     CHECK(s_passcode_forgets == 1, "unpaired without Wi-Fi, the owner's passcode kept");
-    // A network that can't be read isn't one that's gone: the owner keeps the setup and its networks.
-    paired_device();
-    s_owner_wipes = s_wifi_copy_forgets = 0;
-    s_read_fails = "ssid";
-    boot();
-    s_read_fails = NULL;
-    CHECK(s_boot_setup_complete && has("access_token") && s_owner_wipes == 0, "an unreadable network unpaired the owner");
-    expect_wifi_kept("an unreadable network");
+    // A network that can't be read isn't one that's gone, nor one that reads only on a second try: the owner keeps
+    // the setup and its networks.
+    for (int times = 0; times <= 1; times++) {
+        paired_device();
+        s_owner_wipes = s_wifi_copy_forgets = 0;
+        s_read_fails = "ssid";
+        s_read_fails_times = times;
+        boot();
+        s_read_fails = NULL;
+        s_read_fails_times = 0;
+        CHECK(s_boot_setup_complete && has("access_token") && s_owner_wipes == 0,
+              "a network that didn't read unpaired the owner (%d)", times);
+        expect_wifi_kept("a network that didn't read");
+    }
 #else
     CHECK(s_boot_setup_complete && has("access_token"), "Link without saved Wi-Fi unpaired");
     CHECK(s_owner_wipes == 0, "a gadget kept paired wiped its owner's apps and files");
@@ -1513,6 +1552,7 @@ int main(void) {
     (void)noise_ctrl_is_running;
     (void)muse_restart_soon_after;
     revoked_refresh_unpairs_and_forgets_wifi();
+    revoked_behind_a_resetup_prompt();
     revoked_mint_unpairs_and_forgets_wifi();
     refused_refresh_keeps_everything_and_backs_off();
     transient_failures_change_nothing();

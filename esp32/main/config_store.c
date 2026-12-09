@@ -612,8 +612,11 @@ static bool finish_owner_reset(owner_reset_t scope) {
     return true;
 }
 
-void config_freeze_until_restart(void) {
+bool config_unpair_until_restart(void) {
+    // Writers join their set before checking the latch (config_set_str()): one
+    // already in has passed it, so the erase waits for it.
     atomic_store(&s_owner_reset_reboot_required, true);
+    return atomic_load(&s_config_writers) == 0 && config_unpair();
 }
 
 bool config_resume_owner_reset(void) {

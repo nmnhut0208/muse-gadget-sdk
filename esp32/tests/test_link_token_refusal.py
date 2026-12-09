@@ -67,6 +67,7 @@ FUNCTIONS = (
     "static bool store_token_pair_unlocked(",
     "static bool store_refreshed_pair_unlocked(",
     "static void store_pairing_username_unlocked(",
+    "static bool setups_own_credentials(",
     "static void handle_device_token_revoked_unlocked(",
     "static void note_device_token_refused_unlocked(",
     "static void defer_unpair_after_revocation(",

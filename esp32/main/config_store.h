@@ -138,10 +138,12 @@ bool config_unpair(void);
 // their operation gate/auth lock.
 bool config_clear_failed_setup(void);
 
-// No config write until the restart: an unpair that will restart (a revoked
-// token's) keeps a network saved meanwhile from coming back, as a reset that
-// forgets Wi-Fi does. Reads and erases go on.
-void config_freeze_until_restart(void);
+// config_unpair() for an unpair that ends in a restart (a revoked token's):
+// from here no config write until the restart, so a network saved meanwhile
+// never comes back, as a reset that forgets Wi-Fi does; reads and erases go on.
+// A writer already inside NVS could still land after the erase: then nothing
+// is erased, false, and the deferred unpair erases once it's done.
+bool config_unpair_until_restart(void);
 
 // Resume an interrupted owner reset with its original scope. Call immediately
 // after config_store_init(), before WiFi, identity or any credential consumer.

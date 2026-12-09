@@ -1702,8 +1702,15 @@ static void store_pairing_username_unlocked(const char *username) {
 // (defer_unpair_after_revocation()). A setup's own credentials refused while it
 // runs are its failure's to clean up: the networks follow the setup's rules
 // (the ones from before it come back), so only the pairing goes here.
+// A setup's own credentials, stored and in use while it checks them (its auth and VM stages): their refusal is that
+// setup's failure to clean up, by the setup's rules. At any other stage (a re-setup's prompt open, say) the refused
+// token is the committed pairing's.
+static bool setups_own_credentials(void) {
+    return !strcmp(s_setup_stage, "auth") || !strcmp(s_setup_stage, "vm");
+}
+
 static void handle_device_token_revoked_unlocked(const char *context) {
-    bool in_setup = strcmp(s_setup_stage, "done") != 0;
+    bool in_setup = setups_own_credentials();
     ESP_LOGW(TAG, "%s: device credentials revoked; unpairing", context);
     s_last_vm_auth_refresh_attempt_us = 0;
     s_last_vm_auth_refusal_us = 0;
@@ -1713,11 +1720,9 @@ static void handle_device_token_revoked_unlocked(const char *context) {
     // for the deferred unpair, which asks again.
     if (!owner_data_forget_making_room(context, !in_setup, true)) {
         ESP_LOGE(TAG, "%s: the owner data wipe wasn't recorded; the pairing stays for now", context);
-    } else if (in_setup ? !(config_clear_pairing() && config_clear_setup_complete()) : !config_unpair()) {
+    } else if (in_setup ? !(config_clear_pairing() && config_clear_setup_complete()) : !config_unpair_until_restart()) {
         ESP_LOGE(TAG, "%s: pairing credential deletion could not be verified",
                  context);
-    } else if (!in_setup) {
-        config_freeze_until_restart();
     }
 }
 
@@ -1731,7 +1736,7 @@ static void note_device_token_refused_unlocked(const char *context) {
 static void defer_unpair_after_revocation(void) {
     ui_set_status("auth_failed");
     led_status_set_state(LED_STATE_ERROR);
-    if (strcmp(s_setup_stage, "done") != 0) {
+    if (setups_own_credentials()) {
         ESP_LOGW(TAG, "token revoked during setup; setup failure will clean state");
         return;
     }
@@ -3059,6 +3064,9 @@ static bool reset_setup_with_gate_held(const char *source,
         ui_set_status("error_storage");
         led_status_set_state(LED_STATE_ERROR);
         ble_server_send_status("error_storage");
+        // The pairing and its networks are gone and writes are held until a restart: restart all the same, so the
+        // gadget comes back unpaired and ready to be set up, and the next boot finishes the rest (the late part).
+        restart_after_setup_reset();
         return false;
     }
     finish_setup_reset_with_gate_held();
@@ -5763,10 +5771,16 @@ void app_run(void) {
             ESP_LOGW(TAG, "setup done but no device credentials; finishing the unpair");
             setup_complete = !boot_forget_owner("an unpair cut short");
             break;
-        case SETUP_BOOT_CLEAR_NO_WIFI:
-            if (config_key_lookup("ssid") == CONFIG_KEY_LOOKUP_ERROR) {
-                // A network that can't be read isn't one that's gone: the owner keeps the setup and its networks.
-                ESP_LOGW(TAG, "setup done but the saved wifi can't be read; keeping it");
+        case SETUP_BOOT_CLEAR_NO_WIFI: {
+            // Only a network verifiably gone (no entry, or an empty one read back): one that can't be read, or read
+            // only now, isn't, and the owner keeps the setup and its networks.
+            char ssid_again[33] = {0};
+            config_key_lookup_t ssid_entry = config_key_lookup("ssid");
+            bool gone = ssid_entry == CONFIG_KEY_NOT_FOUND
+                || (ssid_entry == CONFIG_KEY_FOUND && config_get_str("ssid", ssid_again, sizeof(ssid_again))
+                    && !ssid_again[0]);
+            if (!gone) {
+                ESP_LOGW(TAG, "setup done but the saved wifi didn't read; keeping it");
                 break;
             }
             ESP_LOGW(TAG, "setup done but no saved wifi; clearing for a fresh pair");
@@ -5775,6 +5789,7 @@ void app_run(void) {
                 provisioned = false;
             }
             break;
+        }
         case SETUP_BOOT_KEEP:
             break;
     }

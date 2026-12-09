@@ -187,6 +187,7 @@ static bool clear_setup_credentials(setup_reset_scope_t scope) {
     return scope == SETUP_RESET_UNPAIR ? config_clear_setup()
          : scope == SETUP_RESET_FAILED_SETUP ? config_clear_failed_setup() : config_unpair();
 }
+typedef int config_key_lookup_t;
 #define CONFIG_KEY_LOOKUP_ERROR -1
 #define CONFIG_KEY_NOT_FOUND 0
 #define CONFIG_KEY_FOUND 1

@@ -386,6 +386,28 @@ static void reset_during_config_write(void) {
     invariant();
 }
 
+/* A revoked token's unpair while a Wi-Fi writer is already inside NVS: nothing is erased under it (its write could
+ * land after), writes are held from here, and the deferred unpair erases it all once the writer is done. */
+static void revoked_unpair_during_config_write(void) {
+    CHECK(atomic_load(&s_config_writers) == 1);
+    CHECK(!config_unpair_until_restart());
+    CHECK(lookup("access_token") && lookup("setup_complete"));
+}
+static void a_revoked_unpair_never_races_a_wifi_writer(void) {
+    for (int immediate = 0; immediate < 2; ++immediate) {
+        fixture(false, immediate);
+        before_open = revoked_unpair_during_config_write;
+        CHECK(config_set_str("password", "written-under-the-unpair"));   // in before the latch: it lands
+        CHECK(!config_set_str("ssid", "saved-after"));                   // held from the unpair on
+        CHECK(config_unpair_until_restart());                            // the deferred unpair: all of it goes
+        CHECK(all_absent(credentials, COUNT(credentials)) && all_absent(wifi_keys, COUNT(wifi_keys)));
+        CHECK(!lookup("setup_complete") && config_device_key_state() == CONFIG_DEVICE_KEY_PRESENT);
+        reboot_ram();
+        CHECK(boot());
+        CHECK(config_set_str("ssid", "new-network"));                    // the restart admits a new setup
+    }
+}
+
 static void overlapping_wifi_writers(void) {
     for (int immediate = 0; immediate < 2; ++immediate) {
         fixture(true, immediate);
@@ -548,6 +570,7 @@ int main(void) {
     }
     full_nvs_with_a_writer_inside();
     overlapping_wifi_writers();
+    a_revoked_unpair_never_races_a_wifi_writer();
     unauthenticated_failure_matrix(false);
     unauthenticated_failure_matrix(true);
     live_boot_retry();

@@ -258,7 +258,7 @@ int main(void) {
         self.assertNotIn("setup_wipe_to_clean", defer)
         self.assertNotIn("noise_ctrl_disconnect", defer)
         self.assertNotIn("esp_restart", defer)
-        setup_guard = defer.index('strcmp(s_setup_stage, "done") != 0')
+        setup_guard = defer.index("if (setups_own_credentials()) {")
         pending = defer.index(
             "atomic_store_explicit(&s_token_revoked_reset_pending, true"
         )
