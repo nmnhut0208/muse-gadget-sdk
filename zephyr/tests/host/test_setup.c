@@ -1019,7 +1019,7 @@ static void test_reprovision(void)
 	      settings_save_one("mg/crash", "x", 1) == 0 && settings_save_one("mg/later", "l", 1) == 0 &&
 	      settings_save_one("mg/off", "o", 1) == 0);
 	for (int i = 0; i < 12; i++) { /* more than one listing's worth */
-		char name[16];
+		char name[32];
 
 		snprintf(name, sizeof(name), "mg/more%d", i);
 		CHECK(settings_save_one(name, "m", 1) == 0);

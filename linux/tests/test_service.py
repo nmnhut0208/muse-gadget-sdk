@@ -978,13 +978,17 @@ def test_a_session_names_a_vm_listed_without_an_id_by_its_url(tmp_path, monkeypa
             return Outcome.CLOSED
 
     monkeypatch.setattr(service_module, "LinkSession", LocalSession)
-    daemon = Service(identity=Identity("02:00:00:00:00:01"), executor=Executor(Account.current()))
-    vm = {"vm_id": "", "vm_name": "Kitchen", "vm_url": "wss://vm-two.example/", "vm_auth_token": "t"}
-    asyncio.run(daemon._session(vm, {"access_token": "a", "refresh_token": "r"}))
-    bare = {"vm_id": "", "vm_name": "Bare", "vm_url": "wss://localhost/", "vm_auth_token": "t"}
-    daemon._owner_gone = True   # the last session ended for an owner change: this attempt backs off, never spins
-    assert asyncio.run(daemon._session(bare, {"access_token": "a", "refresh_token": "r"}))[0] is Outcome.CLOSED
-    assert named == ["vm-two"] and not daemon._owner_gone   # and none for a VM with no id to take
+
+    async def scenario():
+        daemon = Service(identity=Identity("02:00:00:00:00:01"), executor=Executor(Account.current()))
+        vm = {"vm_id": "", "vm_name": "Kitchen", "vm_url": "wss://vm-two.example/", "vm_auth_token": "t"}
+        await daemon._session(vm, {"access_token": "a", "refresh_token": "r"})
+        bare = {"vm_id": "", "vm_name": "Bare", "vm_url": "wss://localhost/", "vm_auth_token": "t"}
+        daemon._owner_gone = True   # the last session ended for an owner change: this attempt backs off, never spins
+        assert (await daemon._session(bare, {"access_token": "a", "refresh_token": "r"}))[0] is Outcome.CLOSED
+        assert named == ["vm-two"] and not daemon._owner_gone   # and none for a VM with no id to take
+
+    asyncio.run(scenario())
 
 
 def test_a_message_waiting_to_go_never_goes_to_an_owner_who_left_meanwhile(monkeypatch):
