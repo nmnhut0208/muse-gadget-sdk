@@ -94,6 +94,10 @@ bool owner_data_restart_owed(void);
 /* That restart, asked for: once a forget ran, the restart's last step erases again whatever a component wrote back
  * meanwhile from what it held in RAM (a setting saved whole), before the RAM goes. */
 void owner_data_sweep_at_restart(void);
+/* The Wi-Fi driver's and Muse's own copies of the networks (MUSE_KEEP_WIFI_KEYS), alone, read back: for a boot that
+ * finishes an unpair a power cut stopped, before its record goes (one older firmware left kept them). False: one
+ * stayed, or NVS couldn't be read. */
+bool owner_data_forget_wifi_copies(void);
 
 #if CONFIG_MUSE_AVATAR_SYNC && !CONFIG_MUSE_WASM_APPS
 /* True while the avatar may not mount or read "files": from a forget until the next boot, and during a boot's

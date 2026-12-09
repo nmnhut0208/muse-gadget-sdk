@@ -531,26 +531,39 @@ bool config_clear_pairing(void) {
 }
 
 
+// The record's value: "forget_wifi" for every unpair and reset; "keep_wifi" for a failed setup's clean-up, which is
+// what firmware before every unpair forgot Wi-Fi wrote for its unpairs too, so an image an update rolls back to still
+// reads it. One that can't be told apart from the other, a record found at boot finishes as an unpair: Wi-Fi too (a
+// failed setup cut short loses the network it saved; a new setup brings one).
+static const char *owner_reset_value(owner_reset_t scope) {
+    return scope == OWNER_RESET_FORGET_WIFI ? "forget_wifi" : "keep_wifi";
+}
+
+static owner_reset_t read_owner_reset_into(char *value, size_t cap);
+
 static owner_reset_t read_owner_reset(void) {
+    char value[16];
+    return read_owner_reset_into(value, sizeof(value));
+}
+
+static owner_reset_t read_owner_reset_into(char *value, size_t cap) {
     nvs_handle_t h;
+    memset(value, 0, cap);
     esp_err_t err = nvs_open(NS, NVS_READONLY, &h);
     // A fresh partition has no homehub namespace yet. Only NOT_FOUND means
     // no intent; an unreadable/unknown marker must never authorize boot.
     if (err == ESP_ERR_NVS_NOT_FOUND) return OWNER_RESET_NONE;
     if (err != ESP_OK) return OWNER_RESET_ERROR;
-    char value[16] = {0};
-    size_t len = sizeof(value);
+    size_t len = cap;
     err = nvs_get_str(h, OWNER_RESET_KEY, value, &len);
     nvs_close(h);
     if (err == ESP_ERR_NVS_NOT_FOUND) return OWNER_RESET_NONE;
     if (err != ESP_OK) return OWNER_RESET_ERROR;
-    // "keep_wifi" is an unpair from firmware before every unpair forgot Wi-Fi (or its failed setup's clean-up, which
-    // can't be told apart): finished now, it forgets Wi-Fi too. A failed setup's clean-up writes "failed_setup".
-    if (strcmp(value, "failed_setup") == 0) return OWNER_RESET_FAILED_SETUP;
-    if (strcmp(value, "keep_wifi") == 0) return OWNER_RESET_FORGET_WIFI;
-    if (strcmp(value, "forget_wifi") == 0) return OWNER_RESET_FORGET_WIFI;
+    if (strcmp(value, "keep_wifi") == 0 || strcmp(value, "forget_wifi") == 0) return OWNER_RESET_FORGET_WIFI;
     return OWNER_RESET_ERROR;
 }
+
+
 
 static const char *const WIFI_KEYS[] = {
     "ssid", "password", "wifi_auth", "wifi_channel", "wifi_others", "wifi_hidden",
@@ -627,9 +640,15 @@ bool config_writers_active(void) {
 }
 
 bool config_resume_owner_reset(void) {
+    return config_resume_owner_reset_forgetting(NULL);
+}
+
+bool config_resume_owner_reset_forgetting(bool (*forget_wifi_copies)(void)) {
     atomic_store(&s_owner_reset_blocked, true);
     owner_reset_t scope = read_owner_reset();
     if (scope == OWNER_RESET_ERROR) return false;
+    // Every record finishes as an unpair: the other copies of the networks first, while the record still says so.
+    if (scope == OWNER_RESET_FORGET_WIFI && forget_wifi_copies && !forget_wifi_copies()) return false;
     if (scope != OWNER_RESET_NONE && !finish_owner_reset(scope)) return false;
     // Boot calls this before starting any writers, so a completed full reset
     // may now admit a new setup. Runtime reset callers must not use this escape.
@@ -663,14 +682,17 @@ static bool begin_owner_reset(owner_reset_t requested) {
     atomic_store(&s_owner_reset_blocked, true);
     owner_reset_t previous = read_owner_reset();
     if (previous == OWNER_RESET_ERROR) return false;
-    // A retry must not narrow an interrupted factory reset to keep-Wi-Fi.
-    owner_reset_t scope = previous == OWNER_RESET_FORGET_WIFI ? previous : requested;
-    const char *value = scope == OWNER_RESET_FORGET_WIFI ? "forget_wifi" : "failed_setup";
+    // A retry never narrows a record left from before: whichever it was, it finishes as an unpair (Wi-Fi too).
+    owner_reset_t scope = previous == OWNER_RESET_NONE ? requested : OWNER_RESET_FORGET_WIFI;
+    const char *value = owner_reset_value(scope);
     esp_err_t err = write_str(OWNER_RESET_KEY, value);
     if (err == ESP_ERR_NVS_NOT_ENOUGH_SPACE && config_make_room_for_reset(scope == OWNER_RESET_FORGET_WIFI)) {
         err = write_str(OWNER_RESET_KEY, value);   // still no room: no reset, and nothing it guards has gone
     }
-    if (err != ESP_OK || read_owner_reset() != scope) return false;
+    char stored[16];
+    if (err != ESP_OK || read_owner_reset_into(stored, sizeof(stored)) == OWNER_RESET_ERROR || strcmp(stored, value) != 0) {
+        return false;
+    }
     return finish_owner_reset(scope);
 }
 

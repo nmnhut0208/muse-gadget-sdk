@@ -721,9 +721,13 @@ hold, menu or token proof clear, and a boot that finishes one): Link's networks
 (names, passwords, the other known ones, a Wi-Fi trial's records), the Wi-Fi
 driver's and Muse's own copies, and the live connection, which drops with no
 reconnect before the restart (`tests/test_link_token_refusal.py`,
-`tests/test_link_config_store.py`). Setting the
+`tests/test_link_config_store.py`). A boot that finds any reset's record left
+(this firmware's or an older one's) finishes it as an unpair, the Wi-Fi
+driver's and Muse's copies first, while the record is still there. Setting the
 gadget up again isn't an unpair: the network the setup brings, a failed setup's
-clean-up and the Wi-Fi trial keep theirs. Every owner change
+clean-up and the Wi-Fi trial keep theirs (a failed setup's clean-up records
+`keep_wifi`, which older firmware reads too, so an update rolled back mid-way
+still boots; cut short, it finishes as an unpair). Every owner change
 restarts the gadget before a new owner uses it (after its answer, a new owner's
 `auth_ok`, or at boot), so nothing the last owner's settings left in RAM stays;
 the restart's last step erases again whatever a component wrote back meanwhile

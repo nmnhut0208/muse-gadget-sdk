@@ -399,6 +399,8 @@ static bool forget_owner_live(bool keep_phone) { CHECK(!keep_phone, "an unpair k
 // test_owner_data.py): asked for before the pairing's erase, so a power cut between them still wipes them, and again
 // once the old session is gone, so nothing it asked for meanwhile stays. With the Wi-Fi copies only on a reset that
 // forgets Wi-Fi (counted).
+static int s_boot_copy_forgets;   // the Wi-Fi driver's and Muse's copies, forgotten by a boot finishing an unpair
+static bool owner_data_forget_wifi_copies(void) { s_boot_copy_forgets++; return true; }
 static int s_wifi_copy_forgets;
 static int s_owner_wipes;
 static bool s_wipe_asked_paired;       /* the first since the counters were reset: the pairing still there */
@@ -560,7 +562,7 @@ static void app_tick(void) {
 
 static bool s_boot_setup_complete, s_boot_provisioned;
 static void boot(void) {
-    CHECK(config_resume_owner_reset(), "boot owner-reset resume");
+    CHECK(resume_owner_reset_at_boot(), "boot owner-reset resume");
     s_vm_auth_refusals = 0;
     s_vm_auth_refresh_interval_us = VM_AUTH_REFRESH_RETRY_INTERVAL_US;
     s_last_vm_auth_refresh_attempt_us = 0;
@@ -740,6 +742,60 @@ static void revoked_behind_a_resetup_prompt(void) {
     CHECK(!config_set_str("ssid", "home"), "a network saved after a revoked token's unpair (prompt)");
     atomic_store(&s_token_revoked_reset_pending, false);
     s_setup_stage = "done";
+}
+
+// A revoked token's deferred unpair that didn't go through (a write done by the time it looked, a passing storage
+// error) stays queued and goes through on a later tick; one that never does stops retrying, the hold kept for the
+// restart (whose boot refuses the token again).
+static void a_revoked_tokens_unpair_is_tried_again(void) {
+    vm_info_t vms[1];
+    paired_device();
+    reset_counters();
+    s_wipe_unrecorded = true;   // nothing can be recorded for now: no erase
+    s_fetch_rc = VM_API_ERR_AUTH;
+    s_refresh_rc = VM_API_ERR_REVOKED;
+    CHECK(fetch_vms_with_refresh_with_gate_held(vms, 1) == VM_API_ERR_AUTH, "fetch rc");
+    s_fetch_rc = s_refresh_rc = 0;
+    CHECK(atomic_load(&s_token_revoked_reset_pending), "unpair not handed to the app task");
+    app_tick();
+    CHECK(has("access_token") && atomic_load(&s_token_revoked_reset_pending), "a deferred unpair that failed was dropped");
+    s_wipe_unrecorded = false;
+    app_tick();
+    expect_pairing_gone("a revoked token's unpair, tried again");
+    expect_wifi_gone("a revoked token's unpair, tried again");
+    CHECK(s_restarts == 1 && !atomic_load(&s_token_revoked_reset_pending), "the retried unpair didn't finish");
+    CHECK(config_resume_owner_reset(), "restart");
+
+    paired_device();
+    reset_counters();
+    s_wipe_unrecorded = true;
+    s_fetch_rc = VM_API_ERR_AUTH;
+    s_refresh_rc = VM_API_ERR_REVOKED;
+    CHECK(fetch_vms_with_refresh_with_gate_held(vms, 1) == VM_API_ERR_AUTH, "fetch rc");
+    s_fetch_rc = s_refresh_rc = 0;
+    for (int i = 0; i < 40; i++) app_tick();
+    CHECK(!atomic_load(&s_token_revoked_reset_pending) && s_restarts == 0, "a deferred unpair that never goes through kept retrying");
+    s_wipe_unrecorded = false;
+    CHECK(config_resume_owner_reset(), "restart");
+}
+
+// An unpair a power cut stopped, from firmware before every unpair forgot Wi-Fi (its record says "keep_wifi"): boot
+// finishes it with the networks too, the Wi-Fi driver's and Muse's copies first.
+static void an_older_firmwares_unpair_cut_short_forgets_wifi(void) {
+    paired_device();
+    nvs_put("owner_reset", "keep_wifi");
+    reset_counters();
+    s_boot_copy_forgets = 0;
+    boot();
+    CHECK(s_boot_copy_forgets == 1, "the Wi-Fi driver's or Muse's copies kept");
+    expect_pairing_gone("an older firmware's unpair cut short");
+    expect_wifi_gone("an older firmware's unpair cut short");
+    CHECK(!has("owner_reset"), "its record kept");
+    // A boot with nothing to finish leaves the copies alone.
+    paired_device();
+    s_boot_copy_forgets = 0;
+    boot();
+    CHECK(s_boot_copy_forgets == 0, "a boot with no unpair to finish forgot the Wi-Fi copies");
 }
 
 // A Wi-Fi write already under way (a proxy save, outside the setup gate) when the token is revoked: nothing is erased
@@ -1614,6 +1670,8 @@ int main(void) {
     revoked_refresh_unpairs_and_forgets_wifi();
     revoked_behind_a_resetup_prompt();
     revoked_while_a_wifi_write_is_under_way();
+    a_revoked_tokens_unpair_is_tried_again();
+    an_older_firmwares_unpair_cut_short_forgets_wifi();
     revoked_mint_unpairs_and_forgets_wifi();
     refused_refresh_keeps_everything_and_backs_off();
     transient_failures_change_nothing();

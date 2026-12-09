@@ -984,6 +984,13 @@ static void restart_after_setup_reset(void) {
     muse_restart_soon_after(MUSE_RESTART_SETUP, SETUP_RESTART_DELAY_MS);   // the restart task
 }
 
+// Boot's first step on the store: an unpair a power cut stopped (its record still there) is finished, the Wi-Fi
+// driver's and Muse's own copies of the networks first (one older firmware left kept them), so a cut meanwhile leaves
+// the record for the next boot. False: storage unavailable; networking and setup wait.
+static bool resume_owner_reset_at_boot(void) {
+    return config_resume_owner_reset_forgetting(owner_data_forget_wifi_copies);
+}
+
 // What an owner change drops beside the records, in one place for every image and every path: a first or new
 // owner's setup (owner_change_forget), an unpair or reset once the pairing's erase is verified
 // (reset_setup_with_gate_held, the server's device.unpair, a boot finishing one: boot_forget_owner), a re-setup
@@ -3499,9 +3506,13 @@ static bool reset_setup_from_control(const char *source,
 }
 
 // The resets handed to the app task, on each tick of either loop (the BLE-only gadget's and app_run's): a factory reset
-// covers an unpair queued alongside it, and an unpair covers a revoked token's. A revoked token's waits for a config
-// write admitted before its hold to finish (nothing is erased under it): it stays queued for the next tick.
+// covers an unpair queued alongside it, and an unpair covers a revoked token's. A revoked token's that didn't erase (a
+// config write admitted before its hold still under way, which it never erases under, or a passing storage error) stays
+// queued for the next tick, up to REVOKED_RESET_TRIES; past that, the hold stays until a restart, and the next boot's
+// refused token unpairs again.
 static void run_deferred_resets(void) {
+    enum { REVOKED_RESET_TRIES = 30 };
+    static unsigned revoked_tries;
     bool factory_reset = atomic_exchange_explicit(&s_setup_reset_pending, false, memory_order_acq_rel);
     bool unpair = atomic_exchange_explicit(&s_unpair_pending, false, memory_order_acq_rel);
     bool revoked = atomic_exchange_explicit(&s_token_revoked_reset_pending, false, memory_order_acq_rel);
@@ -3509,9 +3520,15 @@ static void run_deferred_resets(void) {
         reset_setup_from_control("deferred setup reset", SETUP_RESET_UNPAIR);
     } else if (unpair) {
         reset_setup_from_control("deferred unpair", SETUP_RESET_UNPAIR);
-    } else if (revoked && !reset_setup_from_control("device token revoked", SETUP_RESET_KEEP_DEVICE_KEY)
-               && config_writers_active()) {
-        atomic_store_explicit(&s_token_revoked_reset_pending, true, memory_order_release);
+    } else if (revoked) {
+        if (reset_setup_from_control("device token revoked", SETUP_RESET_KEEP_DEVICE_KEY)) {
+            revoked_tries = 0;
+        } else if (++revoked_tries < REVOKED_RESET_TRIES) {
+            atomic_store_explicit(&s_token_revoked_reset_pending, true, memory_order_release);
+        } else {
+            ESP_LOGE(TAG, "a revoked token's unpair didn't go through; the next boot tries again");
+            revoked_tries = 0;
+        }
     }
 }
 
@@ -5598,7 +5615,7 @@ void app_run(void) {
     // start radios (and before a re-provisioning journal could restore what it
     // erases). Storage faults stay offline and retry without a reboot loop;
     // an empty namespace is a normal first boot, not a reset/read failure.
-    while (!config_resume_owner_reset()) {
+    while (!resume_owner_reset_at_boot()) {
         ESP_LOGE(TAG, "owner reset storage unavailable; keeping networking and setup stopped");
         vTaskDelay(pdMS_TO_TICKS(1000));
     }

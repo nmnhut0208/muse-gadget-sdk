@@ -145,9 +145,11 @@ static int used(void) {
     for (size_t i = 0; i < COUNT(disk); ++i) n += disk[i].key[0] != 0;
     return n;
 }
+static char last_owner_reset_written[16];   // the reset record's value as last written
 esp_err_t nvs_set_str(nvs_handle_t h, const char *key, const char *value) {
     (void)h;
     if (fault('s')) return ESP_FAIL;
+    if (!strcmp(key, "owner_reset")) snprintf(last_owner_reset_written, sizeof(last_owner_reset_written), "%s", value);
     if (capacity && used() >= capacity) return ESP_ERR_NVS_NOT_ENOUGH_SPACE;   // a write needs an entry first
     snprintf(pending_key, sizeof(pending_key), "%s", key);
     snprintf(pending_value, sizeof(pending_value), "%s", value);
@@ -194,6 +196,13 @@ static void identity_init(void) { ++identity_started; }
 static void muse_boot_mark(const char *what) { (void)what; }   // boot timing marks only
 // The owner data wipe (test_owner_data.py runs it): resumed before networking.
 static void owner_data_resume(void) { CHECK(!wifi_started && !identity_started); }
+/* The Wi-Fi driver's and Muse's copies: not modelled here (test_link_token_refusal.py checks boot forgets them). */
+static int wifi_copy_forgets;
+static bool owner_data_forget_wifi_copies(void) {
+    CHECK(lookup("owner_reset"));   // while the record still says so: a cut meanwhile leaves it for the next boot
+    ++wifi_copy_forgets;
+    return true;
+}
 #include "owner_reset_boot.inc"
 
 static void reboot_ram(void) {
@@ -209,7 +218,9 @@ static void reboot_ram(void) {
     events = commits = 0;
     fail_at = cut_at = 0;
 }
+static bool s_resumed_record;   // a boot found a record to finish: every record finishes as an unpair, Wi-Fi too
 static bool boot(void) {
+    if (lookup("owner_reset")) s_resumed_record = true;
     if (setjmp(stalled)) {
         CHECK(!wifi_started && !identity_started);
         CHECK(config_device_key_state() == CONFIG_DEVICE_KEY_UNUSABLE);
@@ -225,6 +236,7 @@ static void fixture(bool full, bool immediate) {
     capacity = 0;
     face_written = false;
     full_scope = full;
+    s_resumed_record = false;
     write_through = immediate;
     reboot_ram();
     for (size_t i = 0; i < COUNT(credentials); ++i) put(credentials[i], "credential");
@@ -245,9 +257,11 @@ static void complete(void) {
     CHECK(all_absent(credentials, COUNT(credentials)));
     CHECK(all_absent(binding_keys, COUNT(binding_keys)));
     CHECK(!lookup("owner_reset"));
+    // A failed setup's clean-up keeps its network; finished at boot (a cut, a failure), it's an unpair: Wi-Fi too.
+    bool wifi_gone = full_scope || s_resumed_record;
     for (size_t i = 0; i < COUNT(wifi_keys); ++i) {
-        CHECK((lookup(wifi_keys[i]) == NULL) == full_scope);
-        if (!full_scope) CHECK(strcmp(lookup(wifi_keys[i])->value, "network") == 0);
+        CHECK((lookup(wifi_keys[i]) == NULL) == wifi_gone);
+        if (!wifi_gone) CHECK(strcmp(lookup(wifi_keys[i])->value, "network") == 0);
     }
     CHECK(!atomic_load(&s_owner_reset_blocked));
     CHECK(config_device_key_state() == CONFIG_DEVICE_KEY_ABSENT);
@@ -284,7 +298,7 @@ static void cut_matrix(bool full, bool immediate) {
     // Also cut every commit in the reconstructed resume, with scope only on disk.
     for (int n = 1; n < total; ++n) {
         fixture(full, immediate);
-        put("owner_reset", full ? "forget_wifi" : "failed_setup");
+        put("owner_reset", full ? "forget_wifi" : "keep_wifi");
         reboot_ram();
         cut_at = n;
         if (!setjmp(cut)) { CHECK(boot()); CHECK(false); }
@@ -297,14 +311,14 @@ static void cut_matrix(bool full, bool immediate) {
 }
 static void failure_matrix(bool full, bool immediate, bool resume) {
     fixture(full, immediate);
-    if (resume) put("owner_reset", full ? "forget_wifi" : "failed_setup");
+    if (resume) put("owner_reset", full ? "forget_wifi" : "keep_wifi");
     CHECK(resume ? config_resume_owner_reset() : reset_owner());
     int total = events;
     char ops[512];
     memcpy(ops, event_ops, sizeof(ops));
     for (int n = 1; n <= total; ++n) {
         fixture(full, immediate);
-        if (resume) put("owner_reset", full ? "forget_wifi" : "failed_setup");
+        if (resume) put("owner_reset", full ? "forget_wifi" : "keep_wifi");
         fail_at = n;
         CHECK(!(resume ? boot() : reset_owner()));
         invariant();
@@ -330,7 +344,7 @@ static void failure_matrix(bool full, bool immediate, bool resume) {
 static void live_boot_retry(void) {
     for (int full = 0; full < 2; ++full) {
         fixture(full, false);
-        put("owner_reset", full ? "forget_wifi" : "failed_setup");
+        put("owner_reset", full ? "forget_wifi" : "keep_wifi");
         CHECK(config_resume_owner_reset());
         int total = events;
         char ops[512];
@@ -340,7 +354,7 @@ static void live_boot_retry(void) {
         // the delay and start once, only after recovery completes.
         for (int n = 1; n <= total; ++n) {
             fixture(full, false);
-            put("owner_reset", full ? "forget_wifi" : "failed_setup");
+            put("owner_reset", full ? "forget_wifi" : "keep_wifi");
             fail_at = n;
             recover_on_delay = true;
             CHECK(boot());
@@ -462,16 +476,27 @@ static void scope_and_unauthenticated_cleanup(void) {
     CHECK(config_clear_failed_setup()); // retry cannot narrow original owner's scope
     complete();
     fixture(true, false);
-    put("owner_reset", "failed_setup");
+    put("owner_reset", "keep_wifi");
     CHECK(config_clear_setup()); // an explicit broader reset upgrades the scope
     complete();
-    // An unpair from firmware before every unpair forgot Wi-Fi, cut short ("keep_wifi"): boot finishes it with the
-    // networks too, never leaving an unpaired device with the last owner's.
-    fixture(true, false);
+    // An unpair from firmware before every unpair forgot Wi-Fi, cut short ("keep_wifi", also what a failed setup's
+    // clean-up writes, so an image an update rolls back to reads it): boot finishes it with the networks too, never
+    // leaving an unpaired device with the last owner's.
+    fixture(false, false);
     put("owner_reset", "keep_wifi");
     reboot_ram();
+    wifi_copy_forgets = 0;
     CHECK(boot());
+    CHECK(all_absent(wifi_keys, COUNT(wifi_keys)) && wifi_copy_forgets == 1);
     complete();
+    reboot_ram();
+    wifi_copy_forgets = 0;
+    CHECK(boot() && wifi_copy_forgets == 0);   // nothing to finish: the copies left alone
+    // What a failed setup's clean-up writes is what that older firmware reads, at every step (a rollback).
+    fixture(false, false);
+    CHECK(config_clear_failed_setup());
+    complete();
+    CHECK(strcmp(last_owner_reset_written, "keep_wifi") == 0);
     fixture(false, false);
     CHECK(config_unpair()); // unauthenticated rejection/housekeeping
     CHECK(config_device_key_state() == CONFIG_DEVICE_KEY_PRESENT);

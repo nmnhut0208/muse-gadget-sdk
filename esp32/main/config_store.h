@@ -148,12 +148,17 @@ bool config_unpair_until_restart(void);
 // A config write is under way (admitted before a hold, not yet done).
 bool config_writers_active(void);
 
-// Resume an interrupted owner reset with its original scope. Call immediately
+// Resume an interrupted owner reset as an unpair (every record: Wi-Fi too). Call immediately
 // after config_store_init(), before WiFi, identity or any credential consumer.
 // Boot only: runtime callers must not reopen writes with this function.
 // False means pending/unreadable reset state: do not start networking/provisioning;
 // retry later. A fresh NVS namespace or absent marker succeeds without writes.
 bool config_resume_owner_reset(void);
+// The same, with forget_wifi_copies (the Wi-Fi driver's and Muse's own copies
+// of the networks, outside this store) run first when there is a record to
+// finish, so a power cut meanwhile leaves it for the next boot; its failure
+// fails the resume.
+bool config_resume_owner_reset_forgetting(bool (*forget_wifi_copies)(void));
 
 // Every owner-started unpair and factory reset: removes WiFi, tokens, the token
 // proof key, vm_url, username, endpoint overrides, the setup-complete and

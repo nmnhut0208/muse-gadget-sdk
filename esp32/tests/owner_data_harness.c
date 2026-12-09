@@ -1003,6 +1003,22 @@ static void wifi_goes_with_every_unpair(void) {
     printf("Wi-Fi goes with every unpair\n");
 }
 
+/* A boot finishing an unpair a power cut stopped erases the Wi-Fi driver's and Muse's copies alone, before the record
+ * goes: nothing else of the owner's (the rest has its own marks) and nothing the unit keeps. */
+static void a_boot_forgets_the_wifi_copies_alone(void) {
+    owned();
+    put_str(MUSE_SETTINGS_NS, MUSE_SETTINGS_KEY_SSID, "home");
+    put_str(MUSE_SETTINGS_NS, MUSE_SETTINGS_KEY_PASS, "secret");
+    put_u8("nvs.net80211", "sta.ssid", 1);
+    put_u8("mg", "settings", 7);
+    put_u8("phy", "cal_data", 1);
+    assert(owner_data_forget_wifi_copies());
+    assert(!find(MUSE_SETTINGS_NS, MUSE_SETTINGS_KEY_SSID) && !find(MUSE_SETTINGS_NS, MUSE_SETTINGS_KEY_PASS));
+    assert(!find("nvs.net80211", "sta.ssid"));
+    assert(find("mg", "settings") && find("phy", "cal_data"));
+    printf("a boot forgets the Wi-Fi copies alone\n");
+}
+
 #if CONFIG_MUSE_WAKEWORD_ENABLE && CONFIG_MUSE_PHOTO_NOTES
 /* The always-on wake word stops listening, photo notes stop taking photos and voice notes stop recording at the
  * owner change itself, not at the restart. */
@@ -1137,6 +1153,7 @@ int main(int argc, char **argv) {
     the_lock_goes_only_after_the_pairing();
     an_owner_change_erases_the_passcode();
     wifi_goes_with_every_unpair();
+    a_boot_forgets_the_wifi_copies_alone();
 #if CONFIG_MUSE_WAKEWORD_ENABLE && CONFIG_MUSE_PHOTO_NOTES
     the_mic_and_camera_stop_at_once();
 #endif
