@@ -209,6 +209,7 @@ static void reboot_ram(void) {
     pending_key[0] = pending_value[0] = 0; // uncommitted handle state is lost
     atomic_store(&s_owner_reset_blocked, false);
     atomic_store(&s_owner_reset_reboot_required, false);
+    s_written_scope = OWNER_RESET_NONE;
     atomic_store(&s_config_writers, 0);
     atomic_store(&s_journal_seq, 0);   // a journal change a cut stopped: RAM is gone
     atomic_store(&s_journal_changing, false);
@@ -497,6 +498,22 @@ static void scope_and_unauthenticated_cleanup(void) {
     CHECK(config_clear_failed_setup());
     complete();
     CHECK(strcmp(last_owner_reset_written, "keep_wifi") == 0);
+    // A failed setup's clean-up that a writer held off, tried again this boot: still a failed setup's, its network
+    // kept and writes open, never an unpair's.
+    fixture(false, false);
+    atomic_store(&s_config_writers, 1);
+    CHECK(!config_clear_failed_setup());
+    atomic_store(&s_config_writers, 0);
+    CHECK(config_clear_failed_setup());
+    complete();
+    CHECK(!atomic_load(&s_owner_reset_reboot_required));
+    // An unpair's record, tried again as a failed setup's: still an unpair's.
+    fixture(false, false);
+    atomic_store(&s_config_writers, 1);
+    CHECK(!config_clear_setup());
+    atomic_store(&s_config_writers, 0);
+    CHECK(config_clear_failed_setup());
+    CHECK(all_absent(wifi_keys, COUNT(wifi_keys)));
     fixture(false, false);
     CHECK(config_unpair()); // unauthenticated rejection/housekeeping
     CHECK(config_device_key_state() == CONFIG_DEVICE_KEY_PRESENT);

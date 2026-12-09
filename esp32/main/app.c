@@ -236,8 +236,9 @@ static bool s_vm_auth_refresh_pending = false;
 // pairing, and a revoked device token unpairs but keeps the device key.
 static atomic_bool s_setup_reset_pending = ATOMIC_VAR_INIT(false);
 static atomic_bool s_unpair_pending = ATOMIC_VAR_INIT(false);
-// Bumped whenever the pairing changes hands (passcode_forget): a Forget
-// asked for under an older setup never erases a newer one.
+// Bumped whenever the pairing changes hands (an unpair or reset finishing, a
+// setup committing): a Forget, or a revoked token's unpair, asked for under an
+// older setup never erases a newer one.
 static atomic_uint s_setup_gen = ATOMIC_VAR_INIT(0);
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
 // A token proof clear whose task couldn't start, deferred to the app task,
@@ -246,6 +247,7 @@ static atomic_bool s_gadget_clear_pending = ATOMIC_VAR_INIT(false);
 static atomic_uint s_gadget_clear_gen = ATOMIC_VAR_INIT(0);
 #endif
 static atomic_bool s_token_revoked_reset_pending = ATOMIC_VAR_INIT(false);
+static atomic_uint s_revoked_setup_gen;   // s_setup_gen when the token was refused: that setup's pair is the one to go
 // A failed setup left the network it joined (on_provision): Link's heartbeat
 // rejoins the saved networks (link_keep_wifi), as Muse's keeper does.
 static __attribute__((unused)) atomic_bool s_link_wifi_left = ATOMIC_VAR_INIT(false);
@@ -1537,12 +1539,14 @@ static bool commit_setup(void) {
         ESP_LOGI(TAG, "node id is now %s", identity_node_id());
         noise_ctrl_set_node_id(identity_node_id());
     }
+    atomic_fetch_add_explicit(&s_setup_gen, 1, memory_order_acq_rel);   // a new pairing
     return true;
 #else
     // What was set by hand went before the setup stored its device key and
     // tokens (on_provision).
     if (!config_mark_setup_complete()) return false;
     passcode_forget("Link setup");
+    atomic_fetch_add_explicit(&s_setup_gen, 1, memory_order_acq_rel);   // a new pairing
     return true;
 #endif
 }
@@ -1578,6 +1582,8 @@ static bool complete_setup_and_stop_ble(const char *reason, uint32_t session_gen
         ble_server_send_pairing_status("auth_ok", session_generation);
     } else if (!config_mark_setup_complete()) {
         ESP_LOGW(TAG, "failed to mark setup complete");
+    } else {
+        atomic_fetch_add_explicit(&s_setup_gen, 1, memory_order_acq_rel);   // a new pairing
     }
     stop_setup_ble(reason);
     return true;
@@ -1754,6 +1760,8 @@ static void defer_unpair_after_revocation(void) {
         return;
     }
     ESP_LOGW(TAG, "token revoked - deferring unpair to app task");
+    atomic_store_explicit(&s_revoked_setup_gen, atomic_load_explicit(&s_setup_gen, memory_order_acquire),
+                          memory_order_release);
     atomic_store_explicit(&s_token_revoked_reset_pending, true,
                           memory_order_release);
 }
@@ -3066,6 +3074,10 @@ static bool reset_setup_with_gate_held(const char *source,
         ui_set_status("error_storage");
         led_status_set_state(LED_STATE_ERROR);
         ble_server_send_status("error_storage");
+        // A step after the pairing's own erase failed (its reset record's, say): the pairing is gone (its setup
+        // marker, which goes last, reads back absent) and writes are held, so the caller restarts and boot finishes
+        // the rest.
+        if (erased) *erased = !config_setup_complete_or_unreadable();
         return false;
     }
     if (erased) *erased = true;
@@ -3506,30 +3518,46 @@ static bool reset_setup_from_control(const char *source,
 }
 
 // The resets handed to the app task, on each tick of either loop (the BLE-only gadget's and app_run's): a factory reset
-// covers an unpair queued alongside it, and an unpair covers a revoked token's. A revoked token's that didn't erase (a
-// config write admitted before its hold still under way, which it never erases under, or a passing storage error) stays
-// queued for the next tick, up to REVOKED_RESET_TRIES; past that, the hold stays until a restart, and the next boot's
-// refused token unpairs again.
+// covers an unpair queued alongside it, and an unpair covers a revoked token's. A revoked token's is for the pairing
+// it refused: a setup committed since (s_setup_gen) has a pair it never refused, which stays. One that didn't go
+// through (a config write admitted before a hold still under way, which it never erases under, or a storage error)
+// stays queued, with every request it covered, for the next tick, up to DEFERRED_RESET_TRIES. Past that, a gadget
+// whose pairing is already gone restarts (writes are held until then, and boot finishes the rest); one still paired
+// keeps its pairing (a revoked token's next refusal, at the latest the next boot's, asks again).
 static void run_deferred_resets(void) {
-    enum { REVOKED_RESET_TRIES = 30 };
-    static unsigned revoked_tries;
+    enum { DEFERRED_RESET_TRIES = 30 };
+    static unsigned tries;
     bool factory_reset = atomic_exchange_explicit(&s_setup_reset_pending, false, memory_order_acq_rel);
     bool unpair = atomic_exchange_explicit(&s_unpair_pending, false, memory_order_acq_rel);
     bool revoked = atomic_exchange_explicit(&s_token_revoked_reset_pending, false, memory_order_acq_rel);
+    if (!factory_reset && !unpair && !revoked) return;
+    bool done;
     if (factory_reset) {
-        reset_setup_from_control("deferred setup reset", SETUP_RESET_UNPAIR);
+        done = reset_setup_from_control("deferred setup reset", SETUP_RESET_UNPAIR);
     } else if (unpair) {
-        reset_setup_from_control("deferred unpair", SETUP_RESET_UNPAIR);
-    } else if (revoked) {
-        if (reset_setup_from_control("device token revoked", SETUP_RESET_KEEP_DEVICE_KEY)) {
-            revoked_tries = 0;
-        } else if (++revoked_tries < REVOKED_RESET_TRIES) {
-            atomic_store_explicit(&s_token_revoked_reset_pending, true, memory_order_release);
-        } else {
-            ESP_LOGE(TAG, "a revoked token's unpair didn't go through; the next boot tries again");
-            revoked_tries = 0;
-        }
+        done = reset_setup_from_control("deferred unpair", SETUP_RESET_UNPAIR);
+    } else {
+        unsigned gen = atomic_load_explicit(&s_revoked_setup_gen, memory_order_acquire);
+        done = reset_setup_checked("device token revoked", SETUP_RESET_KEEP_DEVICE_KEY, &gen, NULL, true)
+            || gen != atomic_load_explicit(&s_setup_gen, memory_order_acquire);   // a newer pairing: not the refused one
     }
+    if (done) {
+        tries = 0;
+        return;
+    }
+    if (++tries < DEFERRED_RESET_TRIES) {
+        if (factory_reset) atomic_store_explicit(&s_setup_reset_pending, true, memory_order_release);
+        if (unpair) atomic_store_explicit(&s_unpair_pending, true, memory_order_release);
+        if (revoked) atomic_store_explicit(&s_token_revoked_reset_pending, true, memory_order_release);
+        return;
+    }
+    tries = 0;
+    if (config_setup_complete_or_unreadable()) {
+        ESP_LOGE(TAG, "a deferred reset didn't go through; the pairing stays");
+        return;
+    }
+    ESP_LOGE(TAG, "a deferred reset didn't finish; restarting unpaired, and the next boot finishes it");
+    if (operation_gate_take(portMAX_DELAY, "deferred reset restart")) restart_after_setup_reset();   // the gate stays held
 }
 
 static void reset_default_vm_with_gate_held(void) {

@@ -177,6 +177,8 @@ typedef struct cJSON cJSON;
 static const char *TAG = "test";
 static bool s_report, s_wipe_ok, s_links_ok, s_task_ok;
 static int s_restarts;
+/* A failed erase leaves the setup (its marker read back). */
+static bool config_setup_complete_or_unreadable(void) { return !s_wipe_ok; }
 static void setup_stage_set(const char *s) { (void)s; }
 /* Every unpair forgets the Wi-Fi driver's and Muse's copies of the network too (forget_wifi). */
 static bool owner_data_forget_making_room(const char *s, bool forget_wifi, bool b) { (void)s; (void)b; assert(forget_wifi); return true; }

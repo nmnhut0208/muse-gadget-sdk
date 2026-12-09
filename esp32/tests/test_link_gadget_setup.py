@@ -198,6 +198,7 @@ int main(void) {
 
 TOKEN_ONLY = r"""
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -209,6 +210,7 @@ TOKEN_ONLY = r"""
 #define CONFIG_MUSE_GADGET_BLE_AUDIO 1
 #define CONFIG_MUSE_ENABLED @MUSE@   /* a first setup forgets what was set by hand, on every image (owner_change_forget()) */
 #define TAG "app"
+static atomic_uint s_setup_gen;   /* a commit bumps it: a reset asked for under an older pairing never erases this one */
 static void log_sink(const char *fmt, ...) { (void)fmt; }
 #define ESP_LOGI(tag, ...) log_sink(__VA_ARGS__)
 #define ESP_LOGW(tag, ...) log_sink(__VA_ARGS__)
@@ -468,8 +470,11 @@ int main(void) {
     /* Optional Wi-Fi: everything in one commit, auth_ok only after it. */
     mode = LINK_WIFI_OPTIONAL;
     reset();
+    unsigned gen = atomic_load(&s_setup_gen);
     run();
     assert(nevents == 1 && !strcmp(events[0], "auth_ok+committed"));
+    /* A new pairing: a reset asked for under the one before (a revoked token's unpair, a Forget) leaves it. */
+    assert(atomic_load(&s_setup_gen) != gen);
     assert(!strcmp(get("access_token"), "@ACCESS@") && !strcmp(get("refresh_token"), "refresh-token"));
     assert(!strcmp(get("mg_proof_k"), "@K@"));
     assert(config_wifi_skipped() && config_setup_complete() && !get("ssid"));

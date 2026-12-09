@@ -209,6 +209,7 @@ static bool s_nvs_encrypted = false;
 static atomic_bool s_owner_reset_blocked;
 static atomic_bool s_owner_reset_reboot_required;
 static atomic_uint s_config_writers;
+
 static const char *OWNER_RESET_KEY = "owner_reset";
 typedef enum {
     OWNER_RESET_ERROR = -1,
@@ -216,6 +217,9 @@ typedef enum {
     OWNER_RESET_FAILED_SETUP,   /* a failed setup's clean-up: the network it saved stays */
     OWNER_RESET_FORGET_WIFI,    /* every unpair and reset */
 } owner_reset_t;
+// The scope of the reset record this boot wrote and hasn't finished (boot finishes every earlier one before anything
+// runs): a retry keeps it, never narrowing an unpair's.
+static owner_reset_t s_written_scope = OWNER_RESET_NONE;
 
 static bool nvs_encryption_possible(void) {
 #ifndef CONFIG_NVS_ENCRYPTION
@@ -650,6 +654,7 @@ bool config_resume_owner_reset_forgetting(bool (*forget_wifi_copies)(void)) {
     // Every record finishes as an unpair: the other copies of the networks first, while the record still says so.
     if (scope == OWNER_RESET_FORGET_WIFI && forget_wifi_copies && !forget_wifi_copies()) return false;
     if (scope != OWNER_RESET_NONE && !finish_owner_reset(scope)) return false;
+    s_written_scope = OWNER_RESET_NONE;
     // Boot calls this before starting any writers, so a completed full reset
     // may now admit a new setup. Runtime reset callers must not use this escape.
     atomic_store(&s_owner_reset_reboot_required, false);
@@ -682,8 +687,11 @@ static bool begin_owner_reset(owner_reset_t requested) {
     atomic_store(&s_owner_reset_blocked, true);
     owner_reset_t previous = read_owner_reset();
     if (previous == OWNER_RESET_ERROR) return false;
-    // A retry never narrows a record left from before: whichever it was, it finishes as an unpair (Wi-Fi too).
-    owner_reset_t scope = previous == OWNER_RESET_NONE ? requested : OWNER_RESET_FORGET_WIFI;
+    // A retry keeps the scope of this boot's record (a failed setup's stays one) and never narrows an unpair's; a record
+    // this boot didn't write (boot finishes those first) finishes as an unpair, Wi-Fi too.
+    owner_reset_t scope = previous == OWNER_RESET_NONE ? requested
+                        : s_written_scope == OWNER_RESET_FAILED_SETUP && requested == OWNER_RESET_FAILED_SETUP
+                            ? OWNER_RESET_FAILED_SETUP : OWNER_RESET_FORGET_WIFI;
     const char *value = owner_reset_value(scope);
     esp_err_t err = write_str(OWNER_RESET_KEY, value);
     if (err == ESP_ERR_NVS_NOT_ENOUGH_SPACE && config_make_room_for_reset(scope == OWNER_RESET_FORGET_WIFI)) {
@@ -693,7 +701,10 @@ static bool begin_owner_reset(owner_reset_t requested) {
     if (err != ESP_OK || read_owner_reset_into(stored, sizeof(stored)) == OWNER_RESET_ERROR || strcmp(stored, value) != 0) {
         return false;
     }
-    return finish_owner_reset(scope);
+    s_written_scope = scope;
+    if (!finish_owner_reset(scope)) return false;
+    s_written_scope = OWNER_RESET_NONE;
+    return true;
 }
 
 bool config_clear_failed_setup(void) {
