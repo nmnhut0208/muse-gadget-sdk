@@ -619,7 +619,7 @@ lowercase: setup offers `gadget-XXXXXX` and stores it with the device tokens.
 A device keeps its stored id (`homelink-XXXXXX` from an earlier setup
 included) until it is set up again. One set up by earlier firmware that
 stored no id holds tokens for `homelink-XXXXXX`: it is unpaired at boot as an
-unpair does it (`boot_forget_owner()`, Wi-Fi kept; an update still to be
+unpair does it (`boot_forget_owner()`, its saved Wi-Fi with it; an update still to be
 verified is kept first, or the unpair waits for the next boot) and must be set
 up again (`main/identity.h`, `tests/test_link_token_refusal.py`,
 `tests/test_link_gadget_setup.py`). Firmware for Muse's own Home Link product
@@ -704,7 +704,8 @@ and wipes everything else the owner left, on every build, with or without the UI
 apps, the avatar or the queue (`main/owner_data.c`, `tests/test_owner_data.py`):
 every entry in the Muse's NVS partition but a short keep list
 (`components/muse/muse_owner_keys.h`: the unit's calibration and firmware state,
-its maker's SDK token, the wipe's own marks, and Wi-Fi on an unpair), whichever
+its maker's SDK token, the wipe's own marks, and, when a new setup changes the
+owner, the network it brings), whichever
 image or component wrote it, so a setting added later goes too; and every data
 partition but firmware state, NVS partitions and the kept labels (apps, files,
 offline clips, a crash dump, any partition a table adds). Keep something only
@@ -713,7 +714,16 @@ partition to `MUSE_KEEP_PARTITIONS` (the test runs every table here). The wake
 word, photo notes and voice notes turn off at once; the passcode lock, the avatar's face and
 what the owner left in Link's store go once the pairing's erase is verified,
 and a boot that finds that cut short on an unpaired gadget finishes it. A boot
-that finds an unpair cut short finishes it the same way. Every owner change
+that finds an unpair cut short finishes it the same way. Every unpair and reset
+also forgets the saved Wi-Fi with the pairing, whichever path started it (the
+BLE `unpair`, the Muse removing the device, a revoked device token, the reset
+hold, menu or token proof clear, and a boot that finishes one): Link's networks
+(names, passwords, the other known ones, a Wi-Fi trial's records), the Wi-Fi
+driver's and Muse's own copies, and the live connection, which drops with no
+reconnect before the restart (`tests/test_link_token_refusal.py`,
+`tests/test_link_config_store.py`). Setting the
+gadget up again isn't an unpair: the network the setup brings, a failed setup's
+clean-up and the Wi-Fi trial keep theirs. Every owner change
 restarts the gadget before a new owner uses it (after its answer, a new owner's
 `auth_ok`, or at boot), so nothing the last owner's settings left in RAM stays;
 the restart's last step erases again whatever a component wrote back meanwhile

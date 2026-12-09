@@ -170,7 +170,7 @@ RESET_FAKES = r"""
 #define ESP_LOGE(tag, ...) ((void)(tag))
 #define LED_STATE_ERROR 0
 #define pdPASS 1
-typedef enum { SETUP_RESET_KEEP_WIFI, SETUP_RESET_FORGET_WIFI, SETUP_RESET_KEEP_DEVICE_KEY } setup_reset_scope_t;
+typedef enum { SETUP_RESET_UNPAIR, SETUP_RESET_KEEP_DEVICE_KEY, SETUP_RESET_FAILED_SETUP } setup_reset_scope_t;
 typedef enum { WS_CONTROL_SET_VM, WS_CONTROL_RESET_VM, WS_CONTROL_UNPAIR } ws_control_action_t;
 typedef struct { ws_control_action_t action; char *url; bool setup_credentials_cleared; } ws_control_args_t;
 typedef struct cJSON cJSON;
@@ -178,7 +178,8 @@ static const char *TAG = "test";
 static bool s_report, s_wipe_ok, s_links_ok, s_task_ok;
 static int s_restarts;
 static void setup_stage_set(const char *s) { (void)s; }
-static bool owner_data_forget_making_room(const char *s, bool a, bool b) { (void)s; (void)a; (void)b; return true; }
+/* Every unpair forgets the Wi-Fi driver's and Muse's copies of the network too (forget_wifi). */
+static bool owner_data_forget_making_room(const char *s, bool forget_wifi, bool b) { (void)s; (void)b; assert(forget_wifi); return true; }
 static void ui_set_status(const char *s) { (void)s; }
 static void led_status_set_state(int s) { (void)s; }
 static void ble_server_send_status(const char *s) { (void)s; }
@@ -233,11 +234,10 @@ static bool kept(setup_reset_scope_t scope, bool wipe_ok, bool links_ok) {
     return s_report;
 }
 int main(void) {
-    assert(!kept(SETUP_RESET_FORGET_WIFI, true, true));      /* a factory reset */
-    assert(!kept(SETUP_RESET_KEEP_WIFI, true, true));        /* an unpair */
-    assert(!kept(SETUP_RESET_KEEP_WIFI, true, false));       /* an unpair whose bonds weren't erased */
+    assert(!kept(SETUP_RESET_UNPAIR, true, true));           /* a factory reset or an unpair */
+    assert(!kept(SETUP_RESET_UNPAIR, true, false));          /* an unpair whose bonds weren't erased */
     assert(kept(SETUP_RESET_KEEP_DEVICE_KEY, true, true));   /* a refused token: the same owner */
-    assert(kept(SETUP_RESET_KEEP_WIFI, false, true));        /* nothing erased: still paired */
+    assert(kept(SETUP_RESET_UNPAIR, false, true));           /* nothing erased: still paired */
     return 0;
 }
 """)

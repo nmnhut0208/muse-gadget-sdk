@@ -267,8 +267,8 @@ static bool config_reprovision_rollback(void) {
     return true;
 }
 static bool config_clear_setup(void) { memset(keys, 0, sizeof(keys)); journal_open = false; return true; }
-/* Boot's cleanup of an unfinished setup: everything but the binding. */
-static bool config_clear_unfinished_setup(void) {
+/* An unpair (boot's cleanup of an unfinished setup too): everything, Wi-Fi included, but the binding. */
+static bool config_unpair(void) {
     char vm[128] = "";
     if (get("bound_vm_id")) snprintf(vm, sizeof(vm), "%s", get("bound_vm_id"));
     config_clear_setup();
@@ -381,9 +381,8 @@ static int owner_wipes;
 static bool owner_data_forget(const char *why, bool forget_wifi) { (void)why; (void)forget_wifi; owner_wipes++; return true; }
 /* A boot finishing an owner change (app.c boot_forget_owner(), run by test_link_token_refusal): the owner's data,
  * then the pairing's erase. */
-static bool boot_forget_owner(const char *why, bool (*erase_pairing)(void), bool forget_wifi) {
-    (void)forget_wifi;
-    return owner_data_forget(why, forget_wifi) && erase_pairing();
+static bool boot_forget_owner(const char *why) {
+    return owner_data_forget(why, true) && config_unpair();
 }
 /* An owner change (owner_data.h): the gadget restarts before a new owner uses it. */
 static int restarts, restart_events;

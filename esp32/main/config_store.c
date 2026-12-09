@@ -504,8 +504,8 @@ bool config_clear_pairing(void) {
         "avatar_vm",     // avatar sync's VM: every image erases it, whether or not it syncs the avatar
         "tok_exp",
         "tok_update",
-        // A token-only setup's mark that it skipped Wi-Fi: the setup's, not the network's. Kept, an unpair that keeps
-        // Wi-Fi would read as that setup cut short at the next boot, which clears the Wi-Fi saved since.
+        // A token-only setup's mark that it skipped Wi-Fi: the setup's, not the network's. Kept, a clean-up that keeps
+        // Wi-Fi (a setup's own) would read as that setup cut short at the next boot, which clears the Wi-Fi saved since.
         "setup_wifi",
     };
     journal_change_begin();   // the journal's marker and copies go too
@@ -530,12 +530,6 @@ bool config_clear_pairing(void) {
     return cleared;
 }
 
-bool config_unpair(void) {
-    // The marker goes last, and only once the pairing is verifiably gone:
-    // boot treats tokens and Wi-Fi without the marker as a legacy pair and
-    // marks it complete again, which would undo a half-finished unpair.
-    return config_clear_pairing() && config_clear_setup_complete();
-}
 
 static owner_reset_t read_owner_reset(void) {
     nvs_handle_t h;
@@ -560,6 +554,16 @@ static const char *const WIFI_KEYS[] = {
     "wifi_proxy", "setup_wifi", "wifi_trial", "wifi_trial_f", "wifi_trial_o",
 };
 #define WIFI_KEY_COUNT (sizeof(WIFI_KEYS) / sizeof(WIFI_KEYS[0]))
+
+bool config_unpair(void) {
+    // The saved Wi-Fi goes with the pairing: none of the owner's networks stays.
+    // The marker goes last, and only once both are verifiably gone: boot treats
+    // tokens and Wi-Fi without the marker as a legacy pair and marks it complete
+    // again, which would undo a half-finished unpair.
+    return config_clear_pairing()
+        && clear_and_verify(WIFI_KEYS, WIFI_KEY_COUNT)
+        && config_clear_setup_complete();
+}
 
 bool config_store_owns(const char *key) {
     // Not in REPROVISION_KEYS, WIFI_KEYS or DEVICE_KEY_KEYS: the markers and the journals. Avatar sync's VM isn't
@@ -590,9 +594,11 @@ static bool finish_owner_reset(owner_reset_t scope) {
     const char *intent_keys[] = {OWNER_RESET_KEY};
     // No part of the binding may disappear until ALL credential state is
     // durably gone and read back absent. Each phase is repeatable after a cut.
-    // Keep the scope marker until Wi-Fi (if requested) and the binding are gone.
-    if (!config_unpair()
+    // Keep the scope marker until Wi-Fi (but a failed setup's) and the binding are gone. The setup marker goes after
+    // the pairing and Wi-Fi (as config_unpair() erases it last).
+    if (!config_clear_pairing()
         || (scope == OWNER_RESET_FORGET_WIFI && !clear_and_verify(WIFI_KEYS, WIFI_KEY_COUNT))
+        || !config_clear_setup_complete()
         || !clear_and_verify(DEVICE_KEY_KEYS, DEVICE_KEY_KEY_COUNT)
         || !clear_and_verify(intent_keys, 1)) {
         return false;
@@ -654,20 +660,12 @@ static bool begin_owner_reset(owner_reset_t requested) {
     return finish_owner_reset(scope);
 }
 
-bool config_unpair_owner(void) {
+bool config_clear_failed_setup(void) {
     return begin_owner_reset(OWNER_RESET_KEEP_WIFI);
 }
 
 bool config_clear_setup(void) {
     return begin_owner_reset(OWNER_RESET_FORGET_WIFI);
-}
-
-bool config_clear_unfinished_setup(void) {
-    // The marker last, as config_unpair() does: Wi-Fi and tokens without it
-    // never read as a finished setup.
-    return config_clear_pairing()
-        && clear_and_verify(WIFI_KEYS, WIFI_KEY_COUNT)
-        && config_clear_setup_complete();
 }
 
 bool config_clear_device_key(void) {

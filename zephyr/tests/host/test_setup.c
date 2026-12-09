@@ -999,6 +999,10 @@ static void test_reprovision(void)
 	CHECK(status_is(app_recv_enc(), "unpaired"));
 	CHECK(host_adv_boosts == boosts + 1); /* fast again for setup */
 	CHECK(!mg_setup_store_complete() && host_settings_count() == 0 && mg_setup_advertise_link());
+	/* No Wi-Fi radio: no network is ever stored (a setup naming one is
+	 * refused), and an unpair leaves no Wi-Fi state, the token-only setup's
+	 * skip included (protocols/README.md: unpairing forgets the networks). */
+	CHECK(!mg_setup_store_wifi_skipped());
 	mg_setup_disconnected();
 }
 

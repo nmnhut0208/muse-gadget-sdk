@@ -26,7 +26,7 @@
  * next image may read what this one never touches.
  *
  * NVS: every entry in the Muse's partition but a short keep list (components/muse/muse_owner_keys.h: the unit's
- * calibration and firmware state, its maker's SDK token, this wipe's marks, and Wi-Fi on an unpair), whichever image
+ * calibration and firmware state, its maker's SDK token, this wipe's marks, and on a setup's owner change the network it brings), whichever image
  * or component wrote it, so a setting added later goes too. The passcode lock, the avatar's face and Link's own store
  * go only once the pairing's erase is verified (owner_data_forget_late()); Link's pairing itself is config_store.c's,
  * erased in its own order. The phones bonded over BLE are ble_server.c's.
@@ -53,8 +53,8 @@
  * to it until the next boot, and are erased here unless it has them mounted, else at the next boot before it mounts
  * them. Any other is erased here on a low-priority task, a sector at a time, skipping blank ones. A failure is logged
  * and the mark stays for the next boot. Never waits on flash, except for an avatar mount already under way. Call it
- * before the pairing's erase and again once the old session is gone. forget_wifi: a reset that forgets Wi-Fi, so the
- * Wi-Fi driver's and Muse's own copies of the network go too; an unpair keeps them. false: an entry stayed or a mark
+ * before the pairing's erase and again once the old session is gone. forget_wifi: an unpair or reset, so the Wi-Fi
+ * driver's and Muse's own copies of the network go too; a setup's owner change keeps them. false: an entry stayed or a mark
  * couldn't be recorded (the wipe still starts); a reset doesn't go ahead without them.
  */
 bool owner_data_forget(const char *why, bool forget_wifi);

@@ -512,7 +512,7 @@ static bool setup_wipe_to_clean(setup_reset_scope_t scope);
 static void setup_fail_for_session(const char *stage, const char *status, const char *reason,
                                    uint32_t session_generation) {
     (void)stage; (void)reason;
-    CHECK(setup_wipe_to_clean(SETUP_RESET_KEEP_WIFI), "a failed setup's clean-up");
+    CHECK(setup_wipe_to_clean(SETUP_RESET_FAILED_SETUP), "a failed setup's clean-up");
     ble_server_send_pairing_status(status, session_generation);
 }
 // A power cut once the setup's tokens are stored: the next session check never returns.
@@ -564,7 +564,8 @@ static void boot(void) {
 // ---- scenarios --------------------------------------------------------------
 
 static const char *const WIFI_KEYS[] = {
-    "ssid", "password", "wifi_channel", "wifi_others", "wifi_hidden",
+    "ssid", "password", "wifi_auth", "wifi_channel", "wifi_others", "wifi_hidden", "wifi_proxy",
+    "wifi_trial", "wifi_trial_f", "wifi_trial_o",
 };
 static const char *const PAIRING_KEYS[] = {
     "access_token", "refresh_token", "api_url_v2", "noise_host", "username",
@@ -579,14 +580,24 @@ static void reset_counters(void) {
     s_late_after_disconnect = false;
 }
 
-static void paired_device(void) {
-    memset(s_nvs, 0, sizeof(s_nvs));
-    CHECK(config_resume_owner_reset(), "fresh device boot");
+// Every saved network's entries: its name and password, the other known ones, a Wi-Fi trial's records.
+static void put_saved_wifi(void) {
     nvs_put("ssid", "home");
     nvs_put("password", "wifi-secret");
+    nvs_put("wifi_auth", "psk");
     nvs_put("wifi_channel", "6");
     nvs_put("wifi_others", "[]");
     nvs_put("wifi_hidden", "0");
+    nvs_put("wifi_proxy", "{}");
+    nvs_put("wifi_trial", "1");
+    nvs_put("wifi_trial_f", "[]");
+    nvs_put("wifi_trial_o", "[]");
+}
+
+static void paired_device(void) {
+    memset(s_nvs, 0, sizeof(s_nvs));
+    CHECK(config_resume_owner_reset(), "fresh device boot");
+    put_saved_wifi();
     nvs_put("access_token", "access-1");
     nvs_put("refresh_token", "refresh-1");
     nvs_put("api_url_v2", "https://api.example");
@@ -640,8 +651,9 @@ static void expect_pairing_gone(const char *when) {
 }
 
 // The VM fetch is refused, forcing a refresh the token service refuses with a
-// 401: the credential is dead. Unpair, keep Wi-Fi, and stop asking.
-static void revoked_refresh_unpairs_but_keeps_wifi(void) {
+// 401: the credential is dead. Unpair, forgetting the saved Wi-Fi as every
+// unpair does, and stop asking.
+static void revoked_refresh_unpairs_and_forgets_wifi(void) {
     paired_device();
     s_fetch_rc = VM_API_ERR_AUTH;
     s_refresh_rc = VM_API_ERR_REVOKED;
@@ -649,28 +661,30 @@ static void revoked_refresh_unpairs_but_keeps_wifi(void) {
     CHECK(fetch_vms_with_refresh_with_gate_held(vms, 1) == VM_API_ERR_AUTH, "fetch rc");
     CHECK(s_refreshes == 1, "refresh not attempted");
     expect_pairing_gone("refresh revoked");
-    expect_wifi_kept("refresh revoked");
+    expect_wifi_gone("refresh revoked");
     CHECK(atomic_load(&s_token_revoked_reset_pending), "unpair not handed to the app task");
     CHECK(!atomic_load(&s_setup_reset_pending) && !atomic_load(&s_unpair_pending),
           "a revoked token asked for a factory reset or an owner unpair");
     CHECK(!strcmp(s_status, "auth_failed"), "status=%s", s_status);
     CHECK(s_owner_wipes == 1 && s_wipe_asked_paired, "a revoked token's unpair kept the owner's apps and files");
+    CHECK(s_wifi_copy_forgets == 1, "a revoked token's unpair kept the Wi-Fi driver's or Muse's copy");
 
     app_tick();
     CHECK(s_disconnects == 1 && s_finished_resets == 1 && s_restarts == 1,
           "deferred unpair did not reset and restart");
     CHECK(s_owner_forgets == 1, "deferred unpair kept the bonds and Muse settings");
     CHECK(s_owner_wipes == 3 && s_wipe_after_disconnect, "deferred unpair kept the owner's apps and files");
+    CHECK(s_wifi_copy_forgets == 3, "deferred unpair kept the Wi-Fi driver's or Muse's copy");
     expect_pairing_gone("deferred unpair");
-    expect_wifi_kept("deferred unpair");
+    expect_wifi_gone("deferred unpair");
 
-    // Next boot: unpaired with Wi-Fi, pairing open, and nothing left to retry.
+    // Next boot: unpaired with no network, pairing open, and nothing left to retry.
     reset_counters();
     boot();
     CHECK(!s_boot_setup_complete && !s_boot_provisioned, "revoked device still paired");
     CHECK(s_windows_opened == 1, "pairing not reopened");
     CHECK(!s_base_url[0] && !s_noise_host[0], "endpoints restored without pairing");
-    expect_wifi_kept("reboot after revocation");
+    expect_wifi_gone("reboot after revocation");
     for (int i = 0; i < 5; i++) {
         s_now += VM_AUTH_REFRESH_MAX_INTERVAL_US;
         CHECK(fetch_vms_with_refresh_with_gate_held(vms, 1) == VM_API_ERR_FAILED, "fetch");
@@ -681,8 +695,9 @@ static void revoked_refresh_unpairs_but_keeps_wifi(void) {
     CHECK(s_refreshes == 0 && s_mints == 0 && s_fetches == 0 && s_restarts == 0,
           "a dead token kept being retried");
 
-    // Re-pairing needs only the app: Wi-Fi is already there.
+    // Re-pairing brings its own network with the setup, and keeps it.
     s_ble_connected = true;
+    put_saved_wifi();
     CHECK(accept_pairing_credentials("access-new", "refresh-new", "user2"), "re-pair");
     CHECK(complete_setup_and_stop_ble("provision", 7), "complete");
     CHECK(has("setup_complete") && !strcmp(value_of("refresh_token"), "refresh-new"),
@@ -690,7 +705,7 @@ static void revoked_refresh_unpairs_but_keeps_wifi(void) {
     expect_wifi_kept("re-pair after revocation");
 }
 
-static void revoked_mint_unpairs_but_keeps_wifi(void) {
+static void revoked_mint_unpairs_and_forgets_wifi(void) {
     // An access token stored without a refresh token is minted into a pair.
     paired_device();
     CHECK(config_erase_key("refresh_token"), "fixture");
@@ -698,7 +713,7 @@ static void revoked_mint_unpairs_but_keeps_wifi(void) {
     CHECK(!ensure_access_token_ready_with_gate_held(false, true), "mint reported ok");
     CHECK(s_mints == 1 && !has("access_token") && !has("setup_complete"),
           "revoked mint source kept");
-    expect_wifi_kept("mint revoked");
+    expect_wifi_gone("mint revoked");
     CHECK(atomic_load(&s_token_revoked_reset_pending), "unpair not handed to the app task");
 
     // A legacy auth_token is migrated the same way.
@@ -708,7 +723,7 @@ static void revoked_mint_unpairs_but_keeps_wifi(void) {
     s_mint_rc = VM_API_ERR_REVOKED;
     CHECK(!ensure_access_token_ready_with_gate_held(false, true), "mint reported ok");
     CHECK(!has("auth_token") && !has("setup_complete"), "revoked legacy token kept");
-    expect_wifi_kept("legacy mint revoked");
+    expect_wifi_gone("legacy mint revoked");
     CHECK(atomic_load(&s_token_revoked_reset_pending), "unpair not handed to the app task");
 }
 
@@ -890,7 +905,7 @@ static void link_heartbeat_retries_a_disconnected_pairing(void) {
     app_tick();
     CHECK(s_tasks_started == 3 && s_connects == 1, "heartbeat retry did not reconnect");
     // Not while unpaired: nothing to retry.
-    CHECK(clear_setup_credentials(SETUP_RESET_KEEP_WIFI), "unpair");
+    CHECK(clear_setup_credentials(SETUP_RESET_UNPAIR), "unpair");
     s_now += VM_AUTH_REFRESH_RETRY_INTERVAL_US;
     app_tick();
     CHECK(s_tasks_started == 3, "heartbeat retried an unpaired device");
@@ -1083,7 +1098,7 @@ static void device_key_follows_only_owner_resets(void) {
     paired_device();
     put_device_key();
     on_unpair();
-    expect_wifi_kept("BLE unpair with a device key");
+    expect_wifi_gone("BLE unpair with a device key");
     CHECK(config_device_key_state() == CONFIG_DEVICE_KEY_ABSENT,
           "BLE unpair kept the device key");
 
@@ -1105,27 +1120,29 @@ static void device_key_follows_only_owner_resets(void) {
           "boot cleanup erased the device key");
 }
 
-static void explicit_unpairs_keep_wifi(void) {
+// Every unpair forgets the saved Wi-Fi with the pairing, whichever path asks: the owner's networks never stay for
+// whoever has the device next. Only a failed setup's clean-up keeps the network that setup saved.
+static void explicit_unpairs_forget_wifi(void) {
     paired_device();
     on_unpair();
     CHECK(s_disconnects == 1 && s_finished_resets == 1, "BLE unpair did not reset");
     CHECK(s_owner_forgets == 1, "BLE unpair kept the bonds");
-    CHECK(s_wifi_copy_forgets == 0, "BLE unpair forgot the Wi-Fi copies");
+    CHECK(s_wifi_copy_forgets == 2, "BLE unpair kept the Wi-Fi driver's or Muse's copy");
     // Nothing the last owner's settings left in RAM for a new one: a restart before one can set the gadget up.
     CHECK(s_restarts == 1 && s_windows_opened == 0, "BLE unpair took a new owner without a restart");
     CHECK(s_owner_wipes == 2 && s_wipe_asked_paired && s_wipe_after_disconnect && s_late_after_disconnect,
           "BLE unpair kept the owner's apps and files");
     expect_pairing_gone("BLE unpair");
-    expect_wifi_kept("BLE unpair");
+    expect_wifi_gone("BLE unpair");
 
-    // A token-only gadget's mark that it skipped Wi-Fi goes with the pairing: the Wi-Fi saved since stays through the
-    // unpair and the boot after its restart (kept, the mark made that boot clear a setup cut short, Wi-Fi and all).
+    // A token-only gadget's mark that it skipped Wi-Fi goes with the pairing and the Wi-Fi saved since, and the boot
+    // after its restart opens pairing with nothing left.
     paired_device();
     CHECK(config_mark_wifi_skipped(), "fixture");
     on_unpair();
     CHECK(!config_wifi_skipped(), "an unpair kept a token-only setup's Wi-Fi mark");
     boot();
-    expect_wifi_kept("token-only unpair, then boot");
+    expect_wifi_gone("token-only unpair, then boot");
 
     paired_device();
     ws_unpaired_task(NULL);
@@ -1133,8 +1150,9 @@ static void explicit_unpairs_keep_wifi(void) {
     CHECK(s_owner_forgets == 1, "node.unpaired kept the bonds");
     CHECK(s_owner_wipes == 2 && s_wipe_asked_paired && s_wipe_after_disconnect,
           "node.unpaired kept the owner's apps and files");
+    CHECK(s_wifi_copy_forgets == 2, "node.unpaired kept the Wi-Fi driver's or Muse's copy");
     expect_pairing_gone("node.unpaired");
-    expect_wifi_kept("node.unpaired");
+    expect_wifi_gone("node.unpaired");
 
     // NVS too full for the wipe's mark: the last owner's entries a set-up gadget can do without (the refresh token
     // among them) make room, and the unpair goes ahead.
@@ -1144,17 +1162,18 @@ static void explicit_unpairs_keep_wifi(void) {
     s_wipe_needs_room = false;
     CHECK(s_finished_resets == 1 && s_owner_forgets == 1, "a full NVS stopped the unpair");
     expect_pairing_gone("full NVS");
-    expect_wifi_kept("full NVS");
+    expect_wifi_gone("full NVS");
 
     // Still no room even so: the unpair stops, and the gadget stays set up as boot sees it (the setup marker, the
-    // access token and Wi-Fi kept), so the owner resets again; boot never unpairs it with their data left.
+    // access token and the network's name kept; the rest of its Wi-Fi, which the unpair forgets anyway, made room), so
+    // the owner resets again; boot never unpairs it with their data left.
     paired_device();
     s_wipe_full = true;
     on_unpair();
     s_wipe_full = false;
     CHECK(s_finished_resets == 0 && !strcmp(s_status, "error_storage"), "a full NVS's unrecorded wipe let the unpair go ahead");
     CHECK(has("setup_complete") && has("access_token"), "a full NVS's refused unpair left the gadget half unpaired");
-    expect_wifi_kept("refused full-NVS unpair");
+    CHECK(has("ssid"), "a full NVS's refused unpair left boot a gadget with no network");
     boot();
     CHECK(s_boot_setup_complete, "boot unpaired a gadget whose reset was refused");
 
@@ -1166,7 +1185,7 @@ static void explicit_unpairs_keep_wifi(void) {
     s_nvs_room = 0;
     CHECK(s_finished_resets == 1 && strcmp(s_status, "error_storage"), "a full NVS stopped the unpair");
     expect_pairing_gone("full NVS, nothing to mark");
-    expect_wifi_kept("full NVS, nothing to mark");
+    expect_wifi_gone("full NVS, nothing to mark");
 
     // Any other wipe that can't be recorded stops the unpair: the pairing stays, as when its erase fails.
     paired_device();
@@ -1178,13 +1197,13 @@ static void explicit_unpairs_keep_wifi(void) {
 
     // device.unpair clears before acknowledging, through the same helper.
     paired_device();
-    CHECK(clear_setup_credentials(SETUP_RESET_KEEP_WIFI), "server unpair pre-clear");
+    CHECK(clear_setup_credentials(SETUP_RESET_UNPAIR), "server unpair pre-clear");
     expect_pairing_gone("device.unpair");
-    expect_wifi_kept("device.unpair");
+    expect_wifi_gone("device.unpair");
 
-    // Setup failure cleanup uses the same scope: a failed re-pair keeps Wi-Fi.
+    // A failed setup's clean-up isn't an unpair: the network that setup saved stays (setup rules).
     paired_device();
-    CHECK(setup_wipe_to_clean(SETUP_RESET_KEEP_WIFI), "setup failure cleanup");
+    CHECK(setup_wipe_to_clean(SETUP_RESET_FAILED_SETUP), "setup failure cleanup");
     CHECK(s_owner_forgets == 0, "a failed setup's clean-up forgot the bonds");
     CHECK(s_owner_wipes == 0, "a failed setup's clean-up wiped the owner's apps and files");
     expect_pairing_gone("setup failure");
@@ -1197,7 +1216,7 @@ static void user_factory_reset_forgets_wifi(void) {
     on_button_long_press();
     CHECK(s_restarts == 1 && s_finished_resets == 1, "5 s hold did not reset");
     CHECK(s_owner_forgets == 1, "5 s hold kept the bonds and Muse settings");
-    CHECK(s_wifi_copy_forgets == 1, "5 s hold kept Muse's Wi-Fi copy");
+    CHECK(s_wifi_copy_forgets == 2, "5 s hold kept Muse's Wi-Fi copy");
     CHECK(s_owner_wipes == 2 && s_wipe_asked_paired && s_wipe_after_disconnect,
           "5 s hold kept the owner's apps and files");
     expect_pairing_gone("5 s hold");
@@ -1254,7 +1273,8 @@ static void reboot_handles_each_state(void) {
 
     // Credentials without a stored node id (set up before ids were stored, for homelink-) aren't this build's: boot
     // unpairs as an unpair does (the owner's data recorded while the pairing is still there, then its erase, their
-    // passcode, face and bonded phones, and a restart), keeps Wi-Fi and opens pairing.
+    // passcode, face and bonded phones, and a restart), forgets its saved Wi-Fi as every unpair does, and opens
+    // pairing.
     paired_device();
     CHECK(config_erase_key("node_id"), "fixture");
     reset_counters();
@@ -1262,8 +1282,8 @@ static void reboot_handles_each_state(void) {
     CHECK(!s_boot_setup_complete && !s_boot_provisioned && s_windows_opened == 1,
           "credentials without their node id kept");
     CHECK(!has("access_token") && !has("setup_complete"), "credentials without their node id kept");
-    expect_wifi_kept("credentials without a node id");
-    CHECK(s_owner_wipes == 1 && s_wipe_asked_paired && s_wifi_copy_forgets == 0, "the owner's data kept");
+    expect_wifi_gone("credentials without a node id");
+    CHECK(s_owner_wipes == 1 && s_wipe_asked_paired && s_wifi_copy_forgets == 1, "the owner's data or networks kept");
     CHECK(s_passcode_forgets == 1 && s_owner_forgets == 1, "the owner's passcode or bonds kept");
     CHECK(s_restarts == 1 && s_ota_kept == 0 && !atomic_load(&s_unpair_pending), "no restart for the next owner");
     // An update still to be verified is kept: unpaired, nothing could verify it, and the restart would roll it back.
@@ -1299,15 +1319,15 @@ static void reboot_handles_each_state(void) {
           "a Home Link build dropped its credentials");
     expect_pairing_kept("Home Link credentials without a node id");
 
-    // After an unpair: Wi-Fi only. Boot keeps it and opens pairing.
+    // After an unpair: nothing. Boot opens pairing.
     paired_device();
-    CHECK(clear_setup_credentials(SETUP_RESET_KEEP_WIFI), "unpair");
+    CHECK(clear_setup_credentials(SETUP_RESET_UNPAIR), "unpair");
     s_owner_wipes = 0;
     boot();
     CHECK(!s_boot_setup_complete && !s_boot_provisioned && s_windows_opened == 1,
           "unpaired boot state");
     CHECK(s_owner_wipes == 0, "an unpaired boot asked for another wipe");
-    expect_wifi_kept("reboot after unpair");
+    expect_wifi_gone("reboot after unpair");
     CHECK(!s_base_url[0], "endpoints restored without pairing");
 
     // An unpair cut short by power loss after erasing the credentials leaves
@@ -1321,7 +1341,8 @@ static void reboot_handles_each_state(void) {
     CHECK(s_owner_wipes == 1, "an unpair cut short kept the owner's apps and files");
     CHECK(s_passcode_forgets == 1 && s_owner_forgets == 1, "an unpair cut short kept the owner's passcode or bonds");
     CHECK(s_restarts == 1, "an unpair cut short didn't restart");
-    expect_wifi_kept("interrupted unpair");
+    CHECK(s_wifi_copy_forgets == 1, "an unpair cut short kept the Wi-Fi driver's or Muse's copy");
+    expect_wifi_gone("interrupted unpair");
 
     // A power cut once the pairing had gone but before its late part (the lock, the face): a boot finds the gadget
     // unpaired and finishes it. One still set up (a reset that failed) keeps its owner's lock.
@@ -1362,15 +1383,16 @@ static void reboot_handles_each_state(void) {
     CHECK(!s_boot_provisioned && !has("access_token"), "half-written pair kept");
     CHECK(s_owner_wipes == 0, "a setup that never finished had no owner to wipe for");
 
-    // Muse forgot its only network after pairing: unpair so it can pair again.
+    // Muse forgot its only network after pairing: unpair so it can pair again, its other networks with it.
     paired_device();
     CHECK(config_erase_key("ssid"), "fixture");
-    s_owner_wipes = s_passcode_forgets = 0;
+    s_owner_wipes = s_passcode_forgets = s_wifi_copy_forgets = 0;
     boot();
 #if WIFI_WITHOUT_PAIRING
     CHECK(!s_boot_setup_complete && !has("access_token") && !has("setup_complete"),
           "Muse without Wi-Fi stays stuck paired");
-    CHECK(has("password") && has("wifi_others"), "unpair erased Wi-Fi keys");
+    expect_wifi_gone("unpaired without Wi-Fi");
+    CHECK(s_wifi_copy_forgets == 1, "unpaired without Wi-Fi, the Wi-Fi driver's or Muse's copy kept");
     CHECK(s_owner_wipes == 1 && s_wipe_asked_paired, "unpaired without Wi-Fi, the owner's apps and files kept");
     CHECK(s_passcode_forgets == 1, "unpaired without Wi-Fi, the owner's passcode kept");
 #else
@@ -1386,6 +1408,7 @@ static void reboot_handles_each_state(void) {
 // update round) keeps it. auth_ok goes out only once the commit holds.
 static void unset_device_with_a_hand_set_account(void) {
     memset(s_nvs, 0, sizeof(s_nvs));
+    CHECK(config_resume_owner_reset(), "fresh device boot");   // an unpair before it restarted
     nvs_put("hand_token", "theirs");
     s_fetch_rc = s_refresh_rc = s_mint_rc = 0;
     s_fetch_vm_count = 1;
@@ -1452,12 +1475,13 @@ static void first_setup_never_keeps_a_hand_set_account(void) {
 
 static void revoked_mint_while_pairing_leaves_cleanup_to_setup_failure(void) {
     paired_device();
-    CHECK(clear_setup_credentials(SETUP_RESET_KEEP_WIFI), "unpair");
+    CHECK(clear_setup_credentials(SETUP_RESET_UNPAIR), "unpair");
+    put_saved_wifi();   // the setup's network
     s_mint_rc = VM_API_ERR_REVOKED;
     s_setup_stage = "auth";
     CHECK(!accept_pairing_credentials("sdk-token", NULL, "user2"), "mint refused");
     CHECK(!atomic_load(&s_unpair_pending) && !atomic_load(&s_token_revoked_reset_pending), "pairing session asked for an unpair");
-    CHECK(setup_wipe_to_clean(SETUP_RESET_KEEP_WIFI), "setup failure");
+    CHECK(setup_wipe_to_clean(SETUP_RESET_FAILED_SETUP), "setup failure");
     expect_wifi_kept("refused mint while pairing");
 }
 
@@ -1470,8 +1494,8 @@ int main(void) {
     (void)muse_keep_vm_session;
     (void)noise_ctrl_is_running;
     (void)muse_restart_soon_after;
-    revoked_refresh_unpairs_but_keeps_wifi();
-    revoked_mint_unpairs_but_keeps_wifi();
+    revoked_refresh_unpairs_and_forgets_wifi();
+    revoked_mint_unpairs_and_forgets_wifi();
     refused_refresh_keeps_everything_and_backs_off();
     transient_failures_change_nothing();
     refused_mint_keeps_its_token_and_backs_off();
@@ -1481,7 +1505,7 @@ int main(void) {
     server_backoffs_are_spread();
     retries_wait_from_a_slow_attempts_end();
     list_vms_answers_off_the_session_task();
-    explicit_unpairs_keep_wifi();
+    explicit_unpairs_forget_wifi();
     user_factory_reset_forgets_wifi();
     device_key_follows_only_owner_resets();
     reboot_handles_each_state();

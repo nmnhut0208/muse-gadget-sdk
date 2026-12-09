@@ -708,7 +708,7 @@ class SetupOtaRoundTest(unittest.TestCase):
         self.assertLess(run.index("atomic_store(&s_ota_pending_verify, true);"), decide)
         ota_round = run[run.index("case SETUP_BOOT_CLEAR_OTA_ROUND:"):]
         ota_round = ota_round[:ota_round.index("break;")]
-        self.assertIn("config_unpair()", ota_round)
+        self.assertIn("config_clear_pairing()", ota_round)   # a setup's: its network stays
         self.assertNotIn("config_mark_setup_complete", ota_round)
         # The rollback waits for a setup in progress and re-checks.
         verify = function_source(APP.read_text(), "static void ota_verify_task(")

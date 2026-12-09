@@ -947,20 +947,21 @@ static void endpoints_from_store(void) {
 }
 #endif
 
-// What a reset erases. Saved Wi-Fi is not pairing state: an unpair keeps it,
-// so the device can be paired again from the app alone. Only a factory reset
-// the user asks for on the device (the 5 s hold, or Reset pairing in the Muse
-// menu or Settings) forgets it, e.g. before giving the device away.
+// What a reset erases. Every unpair and reset forgets the saved Wi-Fi with the
+// pairing (every network's name and password, a Wi-Fi trial's records): the
+// owner's networks never stay for whoever has the device next, and a new setup
+// brings its own. Only a setup's own clean-up keeps the network that setup
+// saved (SETUP_RESET_FAILED_SETUP), as the setup and Wi-Fi trial rules have it.
 //
 // The device key and its VM binding go with resets the owner started in person
 // (button, BLE unpair, a failed BLE setup) or over the device's own control
 // session. A revoked refresh token is an unauthenticated server signal, and
-// must leave them in place: SETUP_RESET_KEEP_DEVICE_KEY unpairs (keeping
-// Wi-Fi) without touching them.
+// must leave them in place: SETUP_RESET_KEEP_DEVICE_KEY unpairs without
+// touching them.
 typedef enum {
-    SETUP_RESET_KEEP_WIFI,
-    SETUP_RESET_FORGET_WIFI,
+    SETUP_RESET_UNPAIR,
     SETUP_RESET_KEEP_DEVICE_KEY,
+    SETUP_RESET_FAILED_SETUP,
 } setup_reset_scope_t;
 
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
@@ -1019,15 +1020,15 @@ static bool clear_setup_credentials(setup_reset_scope_t scope) {
     s_bound_vm_retry_interval_us = BOUND_VM_RETRY_MIN_INTERVAL_US;
     bool cleared;
     switch (scope) {
-        case SETUP_RESET_FORGET_WIFI:
-            cleared = config_clear_setup();   // the device key included
-            break;
         case SETUP_RESET_KEEP_DEVICE_KEY:
-            cleared = config_unpair();
+            cleared = config_unpair();   // Wi-Fi included
             break;
-        case SETUP_RESET_KEEP_WIFI:
+        case SETUP_RESET_FAILED_SETUP:
+            cleared = config_clear_failed_setup();   // the device key included, the setup's network kept
+            break;
+        case SETUP_RESET_UNPAIR:
         default:
-            cleared = config_unpair_owner();
+            cleared = config_clear_setup();   // the device key and Wi-Fi included
             break;
     }
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
@@ -1041,11 +1042,12 @@ static bool clear_setup_credentials(setup_reset_scope_t scope) {
     return cleared;
 }
 
-// Reset to a clean, unpaired state: drop transports, disconnect Wi-Fi, and
-// clear the pairing (and saved Wi-Fi too on a factory reset). Every
-// pairing-recovery path funnels through here; BLE is left as-is for the caller
-// to keep advertising or reboot. Success means NVS committed every erase and
-// readback verified each credential absent.
+// Reset to a clean, unpaired state: drop transports, disconnect Wi-Fi (no
+// reconnect until the restart), and clear the pairing with the saved Wi-Fi (a
+// failed setup's clean-up keeps the network it saved). Every pairing-recovery
+// path funnels through here; BLE is left as-is for the caller to keep
+// advertising or reboot. Success means NVS committed every erase and readback
+// verified each credential absent.
 static void setup_disconnect_to_clean(void) {
 #if !CONFIG_MUSE_GADGET_BLE_STANDALONE
     // A BLE-only gadget never starts Wi-Fi, the VM session or the tunnel.
@@ -1067,7 +1069,8 @@ static bool setup_wipe_to_clean(setup_reset_scope_t scope) {
 }
 
 // The owner data wipe goes before the pairing's erase (owner_data.h), with the Wi-Fi driver's and Muse's own copies of
-// the network on a reset that forgets Wi-Fi. An NVS too full to take its marks still takes
+// the network on an unpair or reset (forget_wifi; a setup keeps the network it brings). An NVS too full to take its
+// marks still takes
 // erases: the last owner's entries a set-up gadget can do without make room (config_make_room_for_reset()), so a
 // power cut meanwhile leaves the owner a gadget to reset again, never an unpaired one with their data. False: still
 // no room, or another failure: the reset doesn't go ahead, and the gadget stays set up. locks_held: the caller holds
@@ -1342,7 +1345,7 @@ static void setup_fail_for_session(const char *stage, const char *status, const 
     // failure had no owner to forget.
     bool forgot = !resetup || restored || owner_data_forget_making_room(stage, false, false);
     // Not recorded: the pairing stays, the journal still open for the next boot's recovery (a storage error).
-    bool cleared = restored || (forgot && setup_wipe_to_clean(SETUP_RESET_KEEP_WIFI));
+    bool cleared = restored || (forgot && setup_wipe_to_clean(SETUP_RESET_FAILED_SETUP));
     if (resetup && !restored && cleared) {
         forgot = passcode_forget(stage) && forgot;
         forgot = forget_owner_live(false) && forgot;
@@ -1689,18 +1692,18 @@ static void store_pairing_username_unlocked(const char *username) {
 
 // The token service refused a refresh or mint with a 401: the credential was
 // revoked, replaced by a newer pairing or already used, and will never work
-// again, so retrying it would only loop. Erase it, keeping saved Wi-Fi, so the
-// device can be paired again from the app alone. The caller hands the rest of
-// the unpair to the app task (defer_unpair_after_revocation()).
+// again, so retrying it would only loop. Unpair, the saved Wi-Fi with it as
+// every unpair, keeping the device key (an unauthenticated signal). The caller
+// hands the rest of the unpair to the app task (defer_unpair_after_revocation()).
 static void handle_device_token_revoked_unlocked(const char *context) {
-    ESP_LOGW(TAG, "%s: device credentials revoked; unpairing (Wi-Fi kept)", context);
+    ESP_LOGW(TAG, "%s: device credentials revoked; unpairing", context);
     s_last_vm_auth_refresh_attempt_us = 0;
     s_last_vm_auth_refusal_us = 0;
     s_vm_auth_refresh_interval_us = VM_AUTH_REFRESH_RETRY_INTERVAL_US;
     s_vm_auth_refusals = 0;
     // Before the pairing's erase: the deferred unpair may not come before a restart. Not recorded: the pairing stays
     // for the deferred unpair, which asks again.
-    if (!owner_data_forget_making_room(context, false, true)) {
+    if (!owner_data_forget_making_room(context, true, true)) {
         ESP_LOGE(TAG, "%s: the owner data wipe wasn't recorded; the pairing stays for now", context);
     } else if (!config_unpair()) {
         ESP_LOGE(TAG, "%s: pairing credential deletion could not be verified",
@@ -1825,7 +1828,7 @@ static bool migrate_legacy_auth_token_locked(bool *revoked) {
 // allow_stale_on_refresh_failure  when a refresh is itself refused, keep the
 //                                 existing token (true) instead of failing
 //                                 (false). On false, a 401 unpairs the device
-//                                 (Wi-Fi kept) and a 403 backs off.
+//                                 (its saved Wi-Fi with it) and a 403 backs off.
 //
 // Refreshing is otherwise avoided. The refresh response's expires_in (14400 s)
 // is the access token's lifetime (365 days is the
@@ -3004,9 +3007,9 @@ static void finish_setup_reset_with_gate_held(void) {
     led_status_set_state(LED_STATE_UNPAIRED);
     ble_server_send_status("unpaired");
     link_pairing_reset();
-    // Again now the old session is gone: nothing it asked for after the first wipe stays for the next owner. The
-    // pairing's erase is verified, so the late part too, bonds and all (no phone to keep).
-    owner_data_forget("unpaired", false);
+    // Again now the old session is gone: nothing it asked for after the first wipe stays for the next owner, Wi-Fi
+    // included. The pairing's erase is verified, so the late part too, bonds and all (no phone to keep).
+    owner_data_forget("unpaired", true);
     (void)owner_data_forget_late(true);
 }
 
@@ -3014,9 +3017,9 @@ static bool reset_setup_with_gate_held(const char *source,
                                        setup_reset_scope_t scope) {
     ESP_LOGI(TAG, "%s - reset setup", source);
     setup_stage_set("reset");
-    // The owner's apps, files, clips and records go on every build, recorded before the pairing's erase: a power cut
-    // between the two still wipes them (owner_data.h). Not recorded: no reset.
-    if (!owner_data_forget_making_room(source, scope == SETUP_RESET_FORGET_WIFI, false)) {
+    // The owner's apps, files, clips, records and networks go on every build, recorded before the pairing's erase: a
+    // power cut between the two still wipes them (owner_data.h). Not recorded: no reset.
+    if (!owner_data_forget_making_room(source, true, false)) {
         ESP_LOGE(TAG, "%s - the owner data wipe wasn't recorded; reset aborted", source);
         ui_set_status("error_storage");
         led_status_set_state(LED_STATE_ERROR);
@@ -3053,16 +3056,16 @@ static bool reset_setup_with_gate_held(const char *source,
 }
 
 // A boot that finds an owner change a power cut stopped (an unpair cut short, a setup with no saved Wi-Fi or no
-// proof key) finishes it as a reset does: the last owner's data recorded before the pairing's erase, then, once that
-// erase is verified, their passcode, face and bonded phones, and a restart. forget_wifi: erase_pairing forgets Link's
-// Wi-Fi, so the other copies of it go too. False: the wipe wasn't recorded or the erase not verified, so the setup
+// proof key) finishes it as an unpair does: the last owner's data and networks recorded before the pairing's erase
+// (config_unpair(): the saved Wi-Fi with it, the device key kept), then, once that erase is verified, their passcode,
+// face and bonded phones, and a restart. False: the wipe wasn't recorded or the erase not verified, so the setup
 // stays for the next boot.
-static bool boot_forget_owner(const char *why, bool (*erase_pairing)(void), bool forget_wifi) {
-    if (!owner_data_forget_making_room(why, forget_wifi, false)) {
+static bool boot_forget_owner(const char *why) {
+    if (!owner_data_forget_making_room(why, true, false)) {
         ESP_LOGE(TAG, "%s: the owner data wipe wasn't recorded; the setup stays", why);
         return false;
     }
-    if (!erase_pairing()) {
+    if (!config_unpair()) {
         ESP_LOGE(TAG, "%s: setup deletion could not be verified", why);
         return false;
     }
@@ -3088,7 +3091,7 @@ static void on_unpair(void) {
         ble_server_send_status("error_operation_in_progress");
         return;
     }
-    if (!reset_setup_with_gate_held("BLE unpair", SETUP_RESET_KEEP_WIFI)) {
+    if (!reset_setup_with_gate_held("BLE unpair", SETUP_RESET_UNPAIR)) {
         operation_gate_give();
         return;
     }
@@ -3533,12 +3536,12 @@ static cJSON *queue_ws_control(ws_control_action_t action, char *url) {
     // gate stays reserved across the worker handoff, so no setup writer can
     // recreate credentials before the delayed disconnect and reboot.
     if (action == WS_CONTROL_UNPAIR) {
-        if (!owner_data_forget_making_room("server unpair", false, false)) {   // before the pairing's erase, as a reset does
+        if (!owner_data_forget_making_room("server unpair", true, false)) {   // before the pairing's erase, as a reset does
             operation_gate_give();
             free_ws_control_args(args);
             return command_error("storage_error", "failed to record the owner data wipe");
         }
-        if (!clear_setup_credentials(SETUP_RESET_KEEP_WIFI)) {
+        if (!clear_setup_credentials(SETUP_RESET_UNPAIR)) {
             operation_gate_give();
             free_ws_control_args(args);
             return command_error("storage_error",
@@ -4559,7 +4562,7 @@ static void on_button_long_press(void) {
     // In SAFE mode the 5 s hold restarts normally (the user's way out
     // without USB); otherwise it resets setup.
     if (muse_bootguard_leave_safe("button held")) return;
-    reset_setup_from_control("button long-press", SETUP_RESET_FORGET_WIFI);
+    reset_setup_from_control("button long-press", SETUP_RESET_UNPAIR);
 }
 
 #if !CONFIG_MUSE_ENABLED
@@ -5004,7 +5007,7 @@ bool app_confirm_pairing_press(int64_t pressed_after_us, bool talk_key) {
 
 static void reset_setup_task(void *arg) {
     (void)arg;
-    reset_setup_from_control("Muse menu reset", SETUP_RESET_FORGET_WIFI);
+    reset_setup_from_control("Muse menu reset", SETUP_RESET_UNPAIR);
     stack_monitor_record(NULL);
     vTaskDelete(NULL);
 }
@@ -5025,7 +5028,7 @@ void app_reset_setup_async(void) {
 // CLEAR_ANSWER_WAIT_MS passed (a 500 ms restart armed at once could beat an
 // answer waiting for credit).
 static void gadget_clear_run(unsigned setup_gen) {
-    bool erased = reset_setup_checked("token proof clear", SETUP_RESET_FORGET_WIFI, &setup_gen,
+    bool erased = reset_setup_checked("token proof clear", SETUP_RESET_UNPAIR, &setup_gen,
                                       mg_ble_proof_clear_done, false);
     if (erased) {
         int64_t until = esp_timer_get_time() + (int64_t)CLEAR_ANSWER_WAIT_MS * 1000;
@@ -5137,7 +5140,7 @@ static void on_device_auth_failure(noise_device_key_auth_result_t result) {
 static void ws_unpaired_task(void *arg) {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(300));
-    reset_setup_from_control("server unpair (node.unpaired)", SETUP_RESET_KEEP_WIFI);
+    reset_setup_from_control("server unpair (node.unpaired)", SETUP_RESET_UNPAIR);
     stack_monitor_record(NULL);
     vTaskDelete(NULL);
 }
@@ -5152,7 +5155,7 @@ static void on_ble_session_status(const char *status) {
     if (xTaskCreate(ws_unpaired_task, "ws_unpair", 4096, NULL, 4, NULL) != pdPASS) {
         // On the session's task: a reset inline would wait for that task.
         ESP_LOGE(TAG, "server unpair worker unavailable; deferring reset");
-        atomic_store_explicit(&s_unpair_pending, true, memory_order_release);   // an unpair keeps Wi-Fi
+        atomic_store_explicit(&s_unpair_pending, true, memory_order_release);   // an unpair, its Wi-Fi with it
     }
 }
 #endif
@@ -5341,10 +5344,9 @@ static void __attribute__((noreturn)) run_ble_standalone(void) {
             if (no_id && !commit_pending_image_on_this_stack("unpairing credentials without a node id")) {
                 ESP_LOGE(TAG, "the update to verify couldn't be kept; the unpair waits for the next boot");
             } else {
-                setup_complete = !boot_forget_owner(no_id ? "set up with no node id" : "set up with no proof key",
-                                                    config_clear_unfinished_setup, true);
+                setup_complete = !boot_forget_owner(no_id ? "set up with no node id" : "set up with no proof key");
             }
-        } else if (!config_clear_unfinished_setup()) {
+        } else if (!config_unpair()) {
             ESP_LOGE(TAG, "partial setup deletion could not be verified");
         }
         mg_glue_setup_changed();
@@ -5419,9 +5421,9 @@ static void __attribute__((noreturn)) run_ble_standalone(void) {
         bool unpair = atomic_exchange_explicit(&s_unpair_pending, false, memory_order_acq_rel);
         bool revoked = atomic_exchange_explicit(&s_token_revoked_reset_pending, false, memory_order_acq_rel);
         if (factory_reset) {
-            reset_setup_from_control("deferred setup reset", SETUP_RESET_FORGET_WIFI);
+            reset_setup_from_control("deferred setup reset", SETUP_RESET_UNPAIR);
         } else if (unpair) {
-            reset_setup_from_control("deferred unpair", SETUP_RESET_KEEP_WIFI);
+            reset_setup_from_control("deferred unpair", SETUP_RESET_UNPAIR);
         } else if (revoked) {
             reset_setup_from_control("device token revoked", SETUP_RESET_KEEP_DEVICE_KEY);
         }
@@ -5707,8 +5709,9 @@ void app_run(void) {
         && config_key_lookup("access_token") == CONFIG_KEY_NOT_FOUND
         && config_key_lookup("auth_token") == CONFIG_KEY_NOT_FOUND;
     // None of the cleanups below is an owner reset, so the device key stays
-    // until the next pairing replaces it, and saved Wi-Fi stays too (an unpair
-    // keeps it).
+    // until the next pairing replaces it. Saved Wi-Fi stays with a setup cut
+    // short (the setup's network) and goes with an unpair finished here
+    // (config_unpair(), as every unpair).
     // A gadget's token-only setup skipped Wi-Fi on purpose (written before its
     // tokens, so a partial one never looks like a Wi-Fi pair).
     bool wifi_skipped = config_wifi_skipped();
@@ -5721,7 +5724,7 @@ void app_run(void) {
         case SETUP_BOOT_CLEAR_OTA_ROUND:
             ESP_LOGW(TAG, "new OTA image found a setup-time OTA round's tokens; "
                           "clearing them for the pairing round");
-            if (!config_unpair()) {
+            if (!config_clear_pairing()) {   // a setup's: its network stays (no marker to erase)
                 ESP_LOGE(TAG, "OTA round setup deletion could not be verified");
             }
             provisioned = false;
@@ -5731,7 +5734,7 @@ void app_run(void) {
             // whole, its Wi-Fi skip included; the device key stays (as above).
             ESP_LOGW(TAG, "partial token-only setup at boot (token=%d); clearing for a fresh setup",
                      provisioned);
-            if (!config_clear_unfinished_setup()) {
+            if (!config_unpair()) {
                 ESP_LOGE(TAG, "partial setup deletion could not be verified");
             }
             provisioned = false;
@@ -5746,11 +5749,11 @@ void app_run(void) {
             break;
         case SETUP_BOOT_FINISH_UNPAIR:
             ESP_LOGW(TAG, "setup done but no device credentials; finishing the unpair");
-            setup_complete = !boot_forget_owner("an unpair cut short", config_unpair, false);
+            setup_complete = !boot_forget_owner("an unpair cut short");
             break;
         case SETUP_BOOT_CLEAR_NO_WIFI:
             ESP_LOGW(TAG, "setup done but no saved wifi; clearing for a fresh pair");
-            if (boot_forget_owner("no saved Wi-Fi", config_unpair, false)) {
+            if (boot_forget_owner("no saved Wi-Fi")) {
                 setup_complete = false;
                 provisioned = false;
             }
@@ -5760,8 +5763,8 @@ void app_run(void) {
     }
 
     // Credentials without the node id they were issued for (identity.h): set up before ids were stored (and
-    // before the proof key), for homelink-XXXXXX. Unless that's this build's id, the device is unpaired, Wi-Fi
-    // kept as an unpair keeps it, rather than go by an id the tokens weren't issued for.
+    // before the proof key), for homelink-XXXXXX. Unless that's this build's id, the device is unpaired, its saved
+    // Wi-Fi with it as every unpair, rather than go by an id the tokens weren't issued for.
     if (setup_complete && provisioned && !identity_unstored_id_usable()
         && config_key_lookup("node_id") == CONFIG_KEY_NOT_FOUND) {   /* a read error never clears */
         ESP_LOGW(TAG, "set up with no node id at boot; unpairing for a fresh setup");
@@ -5771,11 +5774,9 @@ void app_run(void) {
         if (!commit_pending_image_on_this_stack("unpairing credentials without a node id")) {
             ESP_LOGE(TAG, "the update to verify couldn't be kept; the unpair waits for the next boot");
         } else {
-            // As an unpair: the owner's data by the keep list, then the pairing (a token-only setup's whole, as it
-            // skipped Wi-Fi; else the tokens, Wi-Fi kept), then their passcode, face and bonded phones, a restart.
-            bool skipped = config_wifi_skipped();
-            if (boot_forget_owner("set up with no node id", skipped ? config_clear_unfinished_setup : config_unpair,
-                                  skipped)) {
+            // As an unpair: the owner's data and networks by the keep list, then the pairing with its saved Wi-Fi,
+            // then their passcode, face and bonded phones, a restart.
+            if (boot_forget_owner("set up with no node id")) {
                 setup_complete = false;
                 provisioned = config_is_provisioned();
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
@@ -5790,7 +5791,7 @@ void app_run(void) {
     // run_ble_standalone() does for the BLE-only gadget).
     if (GADGET_PROOF && setup_complete && config_key_lookup("mg_proof_k") == CONFIG_KEY_NOT_FOUND) {   /* a read error never clears */
         ESP_LOGW(TAG, "set up with no proof key at boot; clearing for a fresh setup");
-        if (boot_forget_owner("set up with no proof key", config_clear_unfinished_setup, true)) {
+        if (boot_forget_owner("set up with no proof key")) {
             setup_complete = false;
             provisioned = config_is_provisioned();
         }
@@ -6061,9 +6062,9 @@ void app_run(void) {
         bool revoked = atomic_exchange_explicit(&s_token_revoked_reset_pending, false,
                                                 memory_order_acq_rel);
         if (factory_reset) {
-            reset_setup_from_control("deferred setup reset", SETUP_RESET_FORGET_WIFI);
+            reset_setup_from_control("deferred setup reset", SETUP_RESET_UNPAIR);
         } else if (unpair) {
-            reset_setup_from_control("deferred unpair", SETUP_RESET_KEEP_WIFI);
+            reset_setup_from_control("deferred unpair", SETUP_RESET_UNPAIR);
         } else if (revoked) {
             reset_setup_from_control("device token revoked", SETUP_RESET_KEEP_DEVICE_KEY);
         }

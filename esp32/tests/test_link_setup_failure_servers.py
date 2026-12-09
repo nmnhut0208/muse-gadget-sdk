@@ -94,9 +94,9 @@ static void session_tokens_release(void) {
     assert(!strcmp(s_api_base, OLD_API_IN_RAM) && !strcmp(s_noise_host, OLD_NOISE_IN_RAM));
     releases++;
 }
-typedef enum { SETUP_RESET_KEEP_WIFI, SETUP_RESET_FORGET_WIFI } setup_reset_scope_t;
+typedef enum { SETUP_RESET_UNPAIR, SETUP_RESET_KEEP_DEVICE_KEY, SETUP_RESET_FAILED_SETUP } setup_reset_scope_t;
 static bool setup_wipe_to_clean(setup_reset_scope_t scope) {
-    (void)scope;
+    assert(scope == SETUP_RESET_FAILED_SETUP);   /* a failed setup's clean-up: not an unpair, its network kept */
     stored_api[0] = stored_noise[0] = '\0';
     wiped = true;
     join_failure = "";

@@ -238,7 +238,7 @@ static void fixture(bool full, bool immediate) {
     put("other_device_state", "123456");
 }
 static bool reset_owner(void) {
-    return full_scope ? config_clear_setup() : config_unpair_owner();
+    return full_scope ? config_clear_setup() : config_clear_failed_setup();
 }
 static void complete(void) {
     invariant();
@@ -415,18 +415,21 @@ static void overlapping_wifi_writers(void) {
 static void unauthenticated_failure_matrix(bool immediate) {
     fixture(false, immediate);
     CHECK(config_unpair());
+    CHECK(all_absent(wifi_keys, COUNT(wifi_keys)));   // every unpair forgets the saved Wi-Fi
     int total = events;
     for (int n = 1; n <= total; ++n) {
         fixture(false, immediate);
         fail_at = n;
         CHECK(!config_unpair());
         invariant();
-        CHECK(!lookup("owner_reset") && lookup("ssid"));
+        // The marker goes last: a gadget it no longer calls set up keeps neither the pairing nor a network.
+        CHECK(!lookup("owner_reset"));
+        if (!lookup("setup_complete")) CHECK(all_absent(credentials, COUNT(credentials)) && all_absent(wifi_keys, COUNT(wifi_keys)));
         for (size_t i = 0; i < COUNT(binding_keys); ++i) CHECK(lookup(binding_keys[i]));
         reboot_ram();
         CHECK(boot());
         CHECK(config_device_key_state() == CONFIG_DEVICE_KEY_PRESENT);
-        CHECK(!lookup("owner_reset") && lookup("ssid"));
+        CHECK(!lookup("owner_reset"));
         ++failures_checked;
     }
 }
@@ -434,7 +437,7 @@ static void unauthenticated_failure_matrix(bool immediate) {
 static void scope_and_unauthenticated_cleanup(void) {
     fixture(true, false);
     put("owner_reset", "forget_wifi");
-    CHECK(config_unpair_owner()); // retry cannot narrow original owner's scope
+    CHECK(config_clear_failed_setup()); // retry cannot narrow original owner's scope
     complete();
     fixture(true, false);
     put("owner_reset", "keep_wifi");
@@ -443,7 +446,7 @@ static void scope_and_unauthenticated_cleanup(void) {
     fixture(false, false);
     CHECK(config_unpair()); // unauthenticated rejection/housekeeping
     CHECK(config_device_key_state() == CONFIG_DEVICE_KEY_PRESENT);
-    CHECK(!lookup("owner_reset") && lookup("ssid"));
+    CHECK(!lookup("owner_reset") && all_absent(wifi_keys, COUNT(wifi_keys)));
     reboot_ram();
     CHECK(boot());
     CHECK(config_device_key_state() == CONFIG_DEVICE_KEY_PRESENT);

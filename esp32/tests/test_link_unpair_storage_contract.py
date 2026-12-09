@@ -56,7 +56,7 @@ class LinkUnpairStorageContractTest(unittest.TestCase):
         reset = _function_body(self.app, "static bool reset_setup_with_gate_held(")
         finish = _function_body(self.app, "static void finish_setup_reset_with_gate_held(")
         gate = body.index('operation_gate_take(0, "BLE unpair")')
-        shared = body.index('reset_setup_with_gate_held("BLE unpair", SETUP_RESET_KEEP_WIFI)')
+        shared = body.index('reset_setup_with_gate_held("BLE unpair", SETUP_RESET_UNPAIR)')
         disconnect = body.index("ble_server_disconnect_client()")
         self.assertLess(gate, shared)
         self.assertLess(shared, disconnect)
@@ -99,7 +99,7 @@ class LinkUnpairStorageContractTest(unittest.TestCase):
         helper = _function_body(self.app, "static bool reset_setup_with_gate_held(")
 
         self.assertIn(
-            'reset_setup_from_control("button long-press", SETUP_RESET_FORGET_WIFI)', button
+            'reset_setup_from_control("button long-press", SETUP_RESET_UNPAIR)', button
         )
         self.assertIn("if (!setup_wipe_to_clean(scope))", helper)
         self.assertLess(helper.index("if (!setup_wipe_to_clean(scope))"),
@@ -116,7 +116,7 @@ class LinkUnpairStorageContractTest(unittest.TestCase):
         worker = _function_body(self.app, "static void ws_control_task(")
         queue = _function_body(self.app, "static cJSON *queue_ws_control(")
         branch = worker[worker.index("case WS_CONTROL_UNPAIR:") :]
-        clear = queue.index("if (!clear_setup_credentials(SETUP_RESET_KEEP_WIFI))")
+        clear = queue.index("if (!clear_setup_credentials(SETUP_RESET_UNPAIR))")
         task = queue.index("xTaskCreate(ws_control_task")
         accepted = queue.index("return command_ok_accepted()")
         self.assertLess(clear, task)
@@ -144,7 +144,7 @@ class LinkUnpairStorageContractTest(unittest.TestCase):
 
         self.assertIn(
             'reset_setup_from_control("server unpair (node.unpaired)", '
-            "SETUP_RESET_KEEP_WIFI)",
+            "SETUP_RESET_UNPAIR)",
             worker,
         )
         self.assertIn("operation_gate_take(portMAX_DELAY", reset)
@@ -157,7 +157,7 @@ class LinkUnpairStorageContractTest(unittest.TestCase):
         app_run = _function_body(self.app, "void app_run(")
         deferred = app_run.index("atomic_exchange_explicit(&s_unpair_pending, false")
         reset_call = app_run.index(
-            'reset_setup_from_control("deferred unpair", SETUP_RESET_KEEP_WIFI)'
+            'reset_setup_from_control("deferred unpair", SETUP_RESET_UNPAIR)'
         )
         self.assertLess(deferred, reset_call)
 
@@ -264,8 +264,8 @@ int main(void) {
         )
         self.assertLess(setup_guard, pending)
         self.assertIn("return;", defer[setup_guard:pending])
-        # A revoked token unpairs but keeps Wi-Fi and the device key: never the
-        # factory reset or an owner unpair.
+        # A revoked token unpairs (its saved Wi-Fi with it) but keeps the device
+        # key: never the factory reset or an owner unpair.
         self.assertNotIn("s_setup_reset_pending", defer)
         self.assertNotIn("s_unpair_pending", defer)
         self.assertIn("defer_unpair_after_revocation()", ensure)
@@ -296,13 +296,14 @@ int main(void) {
         finish = _function_body(source, "static bool finish_owner_reset(")
         pairing = listed("bool config_clear_pairing(")
         self.assertIn("clear_and_verify(DEVICE_KEY_KEYS", finish)
-        self.assertLess(finish.index("!config_unpair()"),
+        self.assertLess(finish.index("!config_clear_pairing()"),
                         finish.index("!clear_and_verify(DEVICE_KEY_KEYS"))
         self.assertLess(finish.index("!clear_and_verify(DEVICE_KEY_KEYS"),
                         finish.index("!clear_and_verify(intent_keys"))
         # A revoked refresh token is an unauthenticated server signal: it may
-        # drop the token pair (config_unpair() is config_clear_pairing() plus
-        # the marker), never the device key or its VM binding.
+        # drop the token pair and the saved Wi-Fi (config_unpair() is
+        # config_clear_pairing(), Wi-Fi and the marker), never the device key
+        # or its VM binding.
         self.assertFalse(device_keys & pairing)
         self.assertNotIn("config_clear_device_key", _function_body(source, "bool config_unpair("))
         for signature in ("static bool finish_owner_reset(",

@@ -150,7 +150,8 @@ exists only while the service runs or a crash report waits to be sent.
 Unpairing (`musegadget unpair`, the Muse removing the device, a revoked
 token) removes everything there but `config.KEEP_FILES` (the identity, the SDK
 token, that run record and the pairing lock), so a file added later goes with
-the owner too; the pairing goes last. Pairing, token rotation and unpairing hold
+the owner too; the pairing goes last. There's no Wi-Fi to forget: the client
+never stores the network the app sends (`tests/test_ble_setup.py`). Pairing, token rotation and unpairing hold
 `config.owner_lock()`, so an unpair for an older pairing leaves a newer one, and
 a new pairing, first or forced, starts from those files alone
 (`config.save_pairing()`). Only the default state directory, or one this package
