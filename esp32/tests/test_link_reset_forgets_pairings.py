@@ -131,6 +131,7 @@ static esp_err_t nvs_commit(nvs_handle_t h) { (void)h; return ESP_OK; }
 static void nvs_close(nvs_handle_t h) { (void)h; }
 /* The address records (test_an_owner_change_keeps_the_new_phones_bond covers them). */
 static __attribute__((unused)) bool forget_addr_records_but(const void *keep) { (void)keep; return true; }
+static __attribute__((unused)) bool addr_records_cleared_but(const void *keep) { (void)keep; return true; }
 @FN@
 int main(void) {
     for (int on = 0; on < 2; on++) {
@@ -170,6 +171,7 @@ int main(void) {
         fn = ble[listed:ble.index("}\n", ble.index("static int addr_record_listed(")) + 2] if listed >= 0 else ""
         for head in ("static bool forget_stored_bonds(void) {",
                      "static bool forget_addr_records_but(const ble_addr_t *keep) {",
+                     "static bool addr_records_cleared_but(const ble_addr_t *keep) {",
                      "static bool nvs_bonds_only_for(const ble_addr_t *keep) {",
                      "bool ble_server_forget_bonds(void) {", "bool ble_server_forget_bonds_but_connected(void) {"):
             if head in ble:
@@ -318,10 +320,14 @@ static int ble_store_iterate(int obj_type, int (*cb)(int, union ble_store_value 
     }
     return 0;
 }
-static bool addr_delete_fails;
+static bool addr_delete_fails;   /* every delete fails before NimBLE drops the record from RAM (it stays listed) */
+static int addr_delete_fails_n;   /* only the next N do */
+static bool addr_delete_lies;     /* a delete returns 0 and the record stays listed */
 static int ble_store_delete(int type, const union ble_store_key *k) {
     assert(type == BLE_STORE_OBJ_TYPE_PEER_ADDR);
     if (addr_delete_fails) return 3;
+    if (addr_delete_fails_n > 0) { addr_delete_fails_n--; return 3; }
+    if (addr_delete_lies) return 0;
     for (int i = 0; i < 5; i++) {
         if (addr_used[i] && !ble_addr_cmp(&addr_rec[i].peer_rpa_addr, &k->rpa_rec.peer_rpa_addr)) {
             addr_used[i] = false;
@@ -389,6 +395,14 @@ int main(void) {
     nvs_copy[1] = 2;   /* 0xA's */
     nvs_copy[3] = 1;   /* 0xC's */
     assert(ble_server_forget_bonds_but_connected() && addr_records() == 1 && addr_used[2]);
+    /* Earlier phones' records in RAM only (their NVS copies gone) that a delete reported gone but still listed: read
+     * back, false (the caller forgets them all). */
+    set_bonds();
+    set_addr_records();
+    nvs_copy[1] = nvs_copy[3] = 1;
+    addr_delete_lies = true;
+    assert(!ble_server_forget_bonds_but_connected());
+    addr_delete_lies = false;
     /* A NimBLE whose store can't list them: their NVS copies do. */
     set_bonds();
     set_addr_records();
@@ -552,8 +566,24 @@ int main(void) {
     addr_delete_fails = true;
     bool forgot = ble_server_forget_bonds();
     addr_delete_fails = false;
-    /* With no phone kept a delete NimBLE reports failed is left to the namespace erase, which went. */
-    assert(forgot && nbonds == 0 && nvs_bonds == 0);
+    /* Every delete failed before NimBLE dropped the records from RAM: read back, still listed after one more try:
+     * false, the store and the namespace gone all the same. */
+    assert(forgot == !CONFIG_BT_NIMBLE_NVS_PERSIST && nbonds == 0 && nvs_bonds == 0);
+    /* Only the first try failed that way: the read-back's one more delete takes it, and every RAM copy is gone. */
+    set_bonds();
+    set_addr_records();
+    nvs_bonds = 3;
+    addr_delete_fails_n = 1;
+    assert(ble_server_forget_bonds() && addr_records() == (CONFIG_BT_NIMBLE_NVS_PERSIST ? 0 : 3));
+    addr_delete_fails_n = 0;
+    /* A delete that reports success but leaves the record listed: read back, still there: false. */
+    set_bonds();
+    set_addr_records();
+    nvs_bonds = 3;
+    addr_delete_lies = true;
+    forgot = ble_server_forget_bonds();
+    addr_delete_lies = false;
+    assert(forgot == !CONFIG_BT_NIMBLE_NVS_PERSIST && nbonds == 0 && nvs_bonds == 0);
 #if CONFIG_BT_NIMBLE_NVS_PERSIST
     /* The namespace couldn't be opened to list the records (once): the erase decides, and it went. */
     set_bonds();

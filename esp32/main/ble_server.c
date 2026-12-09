@@ -1918,6 +1918,25 @@ static bool forget_addr_records_but(const ble_addr_t *keep) {
     return ok;
 }
 
+// What's left, read back from the live store: a record other than the kept phone's still listed (a delete that failed
+// before NimBLE dropped it from RAM) gets one more delete, and one still listed after that is reported. A RAM copy
+// would go back to flash with NimBLE's next address write, past the namespace erase.
+static bool addr_records_cleared_but(const ble_addr_t *keep) {
+    for (int pass = 0; pass < 2; pass++) {
+        addr_records_t r = {.n = 0, .keep = keep};
+        if (ble_store_iterate(BLE_STORE_OBJ_TYPE_PEER_ADDR, addr_record_listed, &r) != 0) return false;
+        if (r.n == 0) return true;
+        for (int i = 0; pass == 0 && i < r.n; i++) {
+            union ble_store_key k;
+            memset(&k, 0, sizeof(k));
+            k.rpa_rec.peer_rpa_addr = r.addrs[i];
+            (void)ble_store_delete(BLE_STORE_OBJ_TYPE_PEER_ADDR, &k);
+        }
+    }
+    ESP_LOGE(TAG, "a phone's address record is still in the bond store");
+    return false;
+}
+
 // Whether NimBLE's namespace holds, at the indices it restores at boot (1..MAX_BONDS), no bond (our or the peer's
 // keys) and no address record but the kept phone's. A boot whose restore stopped at a blob it couldn't read leaves
 // the rest in NVS only, where the live store doesn't show them and a later boot would restore them. A blob it can't
@@ -1958,19 +1977,24 @@ bool ble_server_forget_bonds(void) {
     if (ble_server_is_started()) {
 #if CONFIG_BT_NIMBLE_NVS_PERSIST
         // The address records first, through the store (a RAM copy left behind would be written back). A delete
-        // NimBLE reports failed has already dropped the record from RAM (its NVS bookkeeping comes after, and stops at
-        // a blob it can't read), and the namespace erase below takes NVS, so it decides nothing here: the store and
-        // the namespace always go next, and a record nothing could read or delete never blocks this or a later
-        // owner change.
+        // NimBLE reports failed has usually dropped the record from RAM already (its NVS bookkeeping comes after, and
+        // stops at a blob it can't read), and the namespace erase below takes NVS, so it decides nothing by itself:
+        // what RAM still holds is read back after the store clear. The store and the namespace always go, so a
+        // record nothing could read or delete never blocks this or a later owner change.
         if (!forget_addr_records_but(NULL)) ESP_LOGW(TAG, "an address record's NVS copy is left to the namespace erase");
 #endif
         int rc = ble_store_clear();
         if (rc != 0) ESP_LOGE(TAG, "couldn't forget bonded phones (rc=%d)", rc);
+#if CONFIG_BT_NIMBLE_NVS_PERSIST
+        bool cleared = addr_records_cleared_but(NULL);
+#else
+        bool cleared = true;
+#endif
         /* NimBLE drops a bond from RAM before its NVS delete, so an earlier delete that failed can leave one in
          * flash that an empty RAM store no longer shows: erase the namespace too (RAM is empty, so they agree). An
          * image that keeps its bonds in RAM erases an earlier image's there. */
         bool erased = forget_stored_bonds();
-        if (rc != 0 || !erased) return false;
+        if (!cleared || rc != 0 || !erased) return false;
         ESP_LOGI(TAG, "forgot all bonded phones");
         return true;
     }
@@ -2001,7 +2025,7 @@ bool ble_server_forget_bonds_but_connected(void) {
     ESP_LOGI(TAG, "forgot %d bonded phone(s); the connected one keeps its bond", dropped);
 #if CONFIG_BT_NIMBLE_NVS_PERSIST
     // Their address records too (one it can't read taken as gone): not erased, false, as for a bond that stayed.
-    if (!forget_addr_records_but(&desc.peer_id_addr)) return false;
+    if (!forget_addr_records_but(&desc.peer_id_addr) || !addr_records_cleared_but(&desc.peer_id_addr)) return false;
     // And none of theirs left in NVS only (a boot's restore cut short at a blob it couldn't read): not verified,
     // false, and the caller forgets them all.
     if (!nvs_bonds_only_for(&desc.peer_id_addr)) {
