@@ -972,7 +972,22 @@ static void test_the_owner_sweep_leaves_the_pairing_to_it(void) {
     for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) CHECK(!config_store_owns(others[i]), others[i]);
 }
 
+/* A Wi-Fi setup's staged mark goes only once all it staged is verified gone: a token whose erase failed keeps it, so
+ * no boot takes that token for a pair from older firmware (setup_boot.h). */
+static void test_the_staged_mark_goes_last(void) {
+    fake_reset();
+    fake_put("access_token", "staged");
+    fake_put("refresh_token", "staged");
+    fake_put(SETUP_STAGED_KEY, "1");
+    s_commit_error_key = "access_token";
+    CHECK(!config_clear_pairing(), "a failed erase was reported as cleared");
+    CHECK(find_entry(SETUP_STAGED_KEY) != NULL, "the staged mark went before the token it stood for");
+    s_commit_error_key = NULL;
+    CHECK(config_clear_pairing() && !find_entry(SETUP_STAGED_KEY) && !find_entry("access_token"), "clear again");
+}
+
 int main(void) {
+    test_the_staged_mark_goes_last();
     test_setup_marker_fails_closed();
     test_set_up_fails_closed();
     test_lookup_is_tri_state();

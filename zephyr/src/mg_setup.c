@@ -160,16 +160,22 @@ static int owner_name_cb(const char *name, size_t len, settings_read_cb read_cb,
 	return 0;
 }
 
-/* Erased, then the live copies reset (mg_app_owner_forget()) before anything could save them again. Non-zero: one
- * wasn't erased. */
+/* Erased, listed again until a listing finds none, then the ones this app writes looked up by name (a listing can end
+ * early, mg_setup_store.c listed_whole()), then the live copies reset (mg_app_owner_forget()) before anything could
+ * save them again. Non-zero: one wasn't erased, or might not have been. */
 static int forget_owner_settings(void)
 {
+	static const char *const known[] = {"mg/cfg", "mg/clk", "mg/crash"};
 	static struct owner_names k; /* the setup's own work queue only */
 	int err = 0;
+	int pass = 0;
 
-	for (int pass = 0; pass < 4 && !err; pass++) {
+	for (; pass < 16 && !err; pass++) {
 		memset(&k, 0, sizeof(k));
-		(void)settings_load_subtree_direct("mg", owner_name_cb, &k);
+		err = settings_load_subtree_direct("mg", owner_name_cb, &k);
+		if (err || k.n == 0) {
+			break;
+		}
 		for (int i = 0; i < k.n; i++) {
 			int e = settings_delete(k.name[i]);
 
@@ -177,8 +183,15 @@ static int forget_owner_settings(void)
 				err = e;
 			}
 		}
-		if (!k.more) {
-			break;
+	}
+	if (!err && pass == 16) {
+		err = -EAGAIN; /* still listing more: not all gone */
+	}
+	for (size_t i = 0; !err && i < ARRAY_SIZE(known); i++) {
+		ssize_t n = settings_get_val_len(known[i]);
+
+		if (n != 0) {
+			err = n < 0 ? (int)n : -EIO; /* there, or a lookup that failed */
 		}
 	}
 	mg_app_owner_forget();
@@ -1146,6 +1159,15 @@ static void handle_provision(const struct mg_json_obj *o)
 		provision_failed("error_storage", gen);
 		return;
 	}
+	/* Another owner: what the last one left beside the setup goes first, so
+	 * no cut after the commit leaves it for the new one; one that can't go
+	 * fails the setup (the old owner keeps the gadget, without it). */
+	if (again && forget_owner_settings()) {
+		mg_psa_wipe(dk, sizeof(dk));
+		mg_psa_wipe(kid, sizeof(kid));
+		provision_failed("error_storage", gen);
+		return;
+	}
 	/* The store rolls back what it wrote: a set-up gadget keeps its old
 	 * tokens, K and device key, one that wasn't keeps nothing. */
 	/* K and the stored set take the offered node id (gadget-). */
@@ -1162,10 +1184,6 @@ static void handle_provision(const struct mg_json_obj *o)
 	mg_psa_wipe(dk, sizeof(dk));
 	mg_psa_wipe(kid, sizeof(kid));
 	forget_clips("set up again");
-	if (again) {
-		/* Another owner: what the last one left beside the setup goes too. */
-		(void)forget_owner_settings();
-	}
 	/* The old tokens, K and device key are gone: no proof made with them
 	 * stands, and no device session opened with them goes on. */
 	mg_token_proof_connection_reset();

@@ -39,8 +39,8 @@ OWNER_LOCK_FILE = ".owner.lock"
 # Written when this package makes the state directory: unpairing sweeps only a directory that's the default one or
 # carries it, never one MUSEGADGET_STATE_DIR points at that holds other things.
 OWNED_MARK_FILE = ".musegadget-state"
-# What unpairing keeps in the state directory: the device's identity, its maker's SDK token, the run record
-# error_report.py keeps while the service runs (a crash report waiting in it goes with the owner), the lock that
+# What unpairing keeps in the state directory: the device's identity, its maker's SDK token, the file of the run
+# record error_report.py keeps while the service runs (what's in it goes with the owner), the lock that
 # orders pairing and unpairing (owner_lock()), and the command guard example's ledger where its earlier versions kept
 # it: an administrator's audit record of the commands Muse ran, kept on purpose across owners (archive or remove it
 # when the device changes hands). Everything else there is the owner's and goes (forget_owner()), so a file added
@@ -209,6 +209,7 @@ def forget_owner(directory: Path | None = None, *, pairing: dict | None = None) 
         if _owned(directory):
             _forget_owner_locked(directory)
         else:
+            _drop_pending_report(directory)
             delete_json(PAIRING_FILE, directory)
     return True
 
@@ -235,14 +236,26 @@ def save_pairing(record: dict, directory: Path | None = None) -> None:
         save_json(_NEXT_PAIRING_FILE, record, directory)
         if _owned(directory):
             _forget_owner_locked(directory, keep_pairing=True)
+        else:
+            _drop_pending_report(directory)
         os.replace(directory / _NEXT_PAIRING_FILE, directory / PAIRING_FILE)
 
 
 def _drop_pending_report(directory: Path) -> None:
-    """The crash report waiting to be sent is the last owner's: only the run record stays."""
+    """A crash report waiting to be sent, and the run record a stopped or crashed service left (its next start would
+    make a report of it), are the last owner's: neither reaches the next one. A service running across the change
+    records nothing more for this run (error_report.py finds no run record)."""
     report = load_json(ERROR_REPORT_FILE, directory)
-    if isinstance(report, dict) and report.pop("pending", None) is not None:
+    if not isinstance(report, dict):
+        return
+    dropped = report.pop("pending", None) is not None
+    dropped = report.pop("run", None) is not None or dropped
+    if not dropped:
+        return
+    if report:
         save_json(ERROR_REPORT_FILE, report, directory)
+    else:
+        delete_json(ERROR_REPORT_FILE, directory)
 
 
 def _forget_owner_locked(directory: Path, keep_pairing: bool = False) -> None:

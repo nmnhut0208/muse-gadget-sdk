@@ -701,6 +701,18 @@ static void the_new_owners_writes_outlive_the_restart(void) {
     put_u8("muse_clock", "offset", 9);           /* the new owner's phone, after auth_ok */
     if (s_pre) s_pre();
     assert(find("muse_clock", "offset"));
+    /* That sweep failing (NVS won't erase): the restart sweeps after all, so nothing of the last owner's stays. */
+    owned();
+    s_pre = NULL;
+    assert(owner_data_forget("Link setup", false));
+    put_u8("mg", "settings", 7);
+    s_erase_fails = true;
+    owner_data_sweep_before_answer();
+    s_erase_fails = false;
+    owner_data_sweep_at_restart();
+    assert(s_pre && find("mg", "settings"));
+    s_pre();
+    assert(!find("mg", "settings"));
     /* A power cut after an unpair's forget, before its restart: the boot's finish takes what came back. */
     owned();
     assert(owner_data_forget("BLE unpair", false));

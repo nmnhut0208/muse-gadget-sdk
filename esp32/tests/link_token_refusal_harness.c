@@ -392,7 +392,8 @@ static bool s_late_owed;
 static bool owner_data_late_owed(void) { return s_late_owed; }
 // What a component wrote back after the forget, before the cut, swept by the boot that finishes it.
 static int s_early_sweeps;
-static bool owner_data_sweep_early(void) { s_early_sweeps++; return true; }
+static bool s_early_sweep_fails;
+static bool owner_data_sweep_early(void) { s_early_sweeps++; return !s_early_sweep_fails; }
 static __attribute__((unused)) void owner_data_sweep_before_answer(void) {}
 // A first Link setup forgets what was set by hand before it, on every image (owner_change_forget in app.c, its own
 // test test_link_reset_forgets_pairings.py): here the hand-set Muse account is the "hand_token" key. On the Wi-Fi
@@ -1278,6 +1279,12 @@ static void reboot_handles_each_state(void) {
     boot();
     CHECK(!s_boot_setup_complete && s_passcode_forgets == 1, "an unpaired boot left the last owner's lock");
     CHECK(s_early_sweeps == 1, "an unpaired boot left what was written back before the cut");
+    // That sweep failing: the late part stays owed (its mark retires with it), so the next boot tries both again.
+    s_passcode_forgets = 0;
+    s_early_sweep_fails = true;
+    boot_finish_late(false);
+    s_early_sweep_fails = false;
+    CHECK(s_passcode_forgets == 0, "a failed early sweep let the late part retire its mark");
     paired_device();
     s_passcode_forgets = 0;
     boot();
@@ -1395,6 +1402,17 @@ static void first_setup_never_keeps_a_hand_set_account(void) {
     s_fetch_vm_count = 1;
     CHECK(s_auth_oks == 0 && !has("setup_complete") && !has("access_token"), "VM refused: setup stored");
     CHECK(has("hand_token") && s_first_setup_forgets == 0, "VM refused: the hand-set account went");
+
+    // Muse calls the staged token dead (a 401 on its refresh): still nobody set up, so nothing set by hand goes, and
+    // no owner wipe runs for it.
+    unset_device_with_a_hand_set_account();
+    s_fetch_rc = VM_API_ERR_AUTH;
+    s_refresh_rc = VM_API_ERR_REVOKED;
+    provision(NULL);
+    s_fetch_rc = s_refresh_rc = 0;
+    CHECK(s_auth_oks == 0 && !has("setup_complete") && !has("access_token") && !has(SETUP_STAGED_KEY),
+          "revoked staged token: setup stored");
+    CHECK(has("hand_token") && s_owner_wipes == 0, "revoked staged token: what was set by hand went");
 #endif
 
     // The hand-set account can't be erased: the setup fails before storing its tokens, its Wi-Fi put back.

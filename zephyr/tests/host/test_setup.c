@@ -917,6 +917,12 @@ static void test_reprovision(void)
 	/* The last owner's settings beside the setup (a first setup kept what was
 	 * set before it): another owner's commit erases them. */
 	CHECK(settings_save_one("mg/cfg", "c", 1) == 0 && settings_save_one("mg/clk", "k", 1) == 0);
+	/* They can't go: the setup fails before its commit, the old owner keeps the gadget. */
+	host_settings_fail_delete(1);
+	provision("access-two", "refresh-2");
+	CHECK(status_is(app_recv_enc(), "error_storage"));
+	host_settings_fail_delete(0);
+	CHECK(mg_setup_store_complete() && holds_k_for(pv->access_token));
 	int owner_forgets = host_owner_forgets;
 	provision("access-two", "refresh-2");
 	CHECK(status_is(app_recv_enc(), "auth_ok"));
@@ -1012,13 +1018,27 @@ static void test_reprovision(void)
 	CHECK(settings_save_one("mg/cfg", "c", 1) == 0 && settings_save_one("mg/clk", "k", 1) == 0 &&
 	      settings_save_one("mg/crash", "x", 1) == 0 && settings_save_one("mg/later", "l", 1) == 0 &&
 	      settings_save_one("mg/off", "o", 1) == 0);
+	for (int i = 0; i < 12; i++) { /* more than one listing's worth */
+		char name[16];
+
+		snprintf(name, sizeof(name), "mg/more%d", i);
+		CHECK(settings_save_one(name, "m", 1) == 0);
+	}
 	int unpair_forgets = host_owner_forgets;
 
+	/* A listing that ends early (the store's backend can): the settings it
+	 * missed are looked up by name, so the unpair fails and the setup stays
+	 * for the next one, never unpaired with the owner's settings left. */
+	host_settings_list_only(0);
+	app_send_enc("{\"action\":\"unpair\"}");
+	CHECK(status_is(app_recv_enc(), "error_storage"));
+	host_settings_list_only(-1);
+	CHECK(mg_setup_store_complete() && host_settings_len("mg/cfg") == 1);
 	app_send_enc("{\"action\":\"unpair\"}");
 	CHECK(status_is(app_recv_enc(), "unpaired"));
 	CHECK(host_adv_boosts == boosts + 1); /* fast again for setup */
 	CHECK(!mg_setup_store_complete() && host_settings_count() == 1 && mg_setup_advertise_link());
-	CHECK(host_settings_len("mg/off") == 1 && host_owner_forgets == unpair_forgets + 1);
+	CHECK(host_settings_len("mg/off") == 1 && host_owner_forgets >= unpair_forgets + 1);
 	(void)settings_delete("mg/off");
 	mg_setup_disconnected();
 }

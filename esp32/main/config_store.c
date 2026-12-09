@@ -507,8 +507,10 @@ bool config_clear_pairing(void) {
         // A token-only setup's mark that it skipped Wi-Fi: the setup's, not the network's. Kept, an unpair that keeps
         // Wi-Fi would read as that setup cut short at the next boot, which clears the Wi-Fi saved since.
         "setup_wifi",
-        SETUP_STAGED_KEY,   // a Wi-Fi setup's staged mark goes with what it staged
     };
+    // A Wi-Fi setup's staged mark goes last, once all it staged is verified gone: a token left behind keeps it, so no
+    // boot takes that token for a pair from older firmware.
+    static const char *const staged[] = {SETUP_STAGED_KEY};
     journal_change_begin();   // the journal's marker and copies go too
     journal_state_t journal = journal_state();
     bool cleared = journal != JOURNAL_UNKNOWN;   // can't tell what it would retire: nothing goes
@@ -523,7 +525,8 @@ bool config_clear_pairing(void) {
         }
     }
     cleared = cleared && clear_and_verify(first, sizeof(first) / sizeof(first[0]))
-              && clear_and_verify(keys, sizeof(keys) / sizeof(keys[0]));
+              && clear_and_verify(keys, sizeof(keys) / sizeof(keys[0]))
+              && clear_and_verify(staged, 1);
     journal_change_end();
     // The avatar face is the user's: it goes with the pairing, after
     // the endpoints and credentials.

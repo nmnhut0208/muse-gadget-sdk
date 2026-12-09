@@ -199,13 +199,19 @@ def test_each_pairing_has_its_own_owner_whatever_its_tokens(tmp_path):
 
 
 def test_a_waiting_crash_report_goes_with_the_owner(tmp_path):
-    # The run record stays (the service is running); the report of the last owner's crash isn't sent to the next.
-    for change in ("unpair", "pair"):
-        _owned(tmp_path)
-        config.save_json(config.PAIRING_FILE, {"access_token": "a", "refresh_token": "r"}, tmp_path)
-        config.save_json(config.ERROR_REPORT_FILE, {"run": {"version": "1"}, "pending": {"reason": "panic"}}, tmp_path)
-        if change == "unpair":
-            config.forget_owner(tmp_path)
-        else:
-            config.save_pairing({"access_token": "b", "refresh_token": "s"}, tmp_path)
-        assert config.load_json(config.ERROR_REPORT_FILE, tmp_path) == {"run": {"version": "1"}}, change
+    # Neither a report waiting to be sent nor the run record a stopped or crashed service left (its next start would
+    # report it) reaches the next owner, in a directory this package made or another.
+    for owned in (True, False):
+        for change in ("unpair", "pair"):
+            d = tmp_path / f"{owned}-{change}"
+            d.mkdir()
+            if owned:
+                _owned(d)
+            config.save_json(config.PAIRING_FILE, {"access_token": "a", "refresh_token": "r"}, d)
+            config.save_json(config.ERROR_REPORT_FILE, {"run": {"version": "1", "fault": {"cause": "E"}},
+                                                        "pending": {"reason": "panic"}}, d)
+            if change == "unpair":
+                config.forget_owner(d)
+            else:
+                config.save_pairing({"access_token": "b", "refresh_token": "s"}, d)
+            assert config.load_json(config.ERROR_REPORT_FILE, d) is None, (owned, change)

@@ -599,25 +599,25 @@ bool owner_data_restart_owed(void)
 
 /* Whatever a component wrote back since the forget (a setting saved from what it held in RAM) goes, in each part this
  * run did. Its own failure changes nothing: the forget's marks, not this, carry what a power cut stopped. */
-static void sweep_written_back(void)
+static bool sweep_written_back(void)
 {
-    if (!atomic_load(&s_forgot)) return;
-    (void)sweep(EARLY, atomic_load(&s_forgot_wifi));
-    if (atomic_load(&s_late_done)) (void)sweep(LATE, false);   /* never the bonds: a new owner's phone may keep its own */
+    if (!atomic_load(&s_forgot)) return true;
+    bool ok = sweep(EARLY, atomic_load(&s_forgot_wifi));
+    if (atomic_load(&s_late_done)) ok = sweep(LATE, false) && ok;   /* never the bonds: a new owner's phone may keep its own */
+    return ok;
 }
 
 /* The restart's own step (muse_restart_set_pre()), before the RAM goes; not again once it went before a new owner's
  * answer (owner_data_sweep_before_answer()), whose phone may have written since. */
 static void sweep_at_restart(void)
 {
-    if (!atomic_load(&s_swept_for_answer)) sweep_written_back();
+    if (!atomic_load(&s_swept_for_answer)) (void)sweep_written_back();
 }
 
 void owner_data_sweep_before_answer(void)
 {
-    if (!atomic_load(&s_forgot)) return;
-    sweep_written_back();
-    atomic_store(&s_swept_for_answer, true);
+    /* Not all erased: the restart sweeps again (the new phone's writes go with it, the last owner's never stay). */
+    if (atomic_load(&s_forgot) && sweep_written_back()) atomic_store(&s_swept_for_answer, true);
 }
 
 bool owner_data_sweep_early(void)

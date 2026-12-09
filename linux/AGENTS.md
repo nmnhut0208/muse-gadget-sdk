@@ -149,8 +149,9 @@ unpairing, `pairing.json` holds the device tokens, and `error_report.json`
 exists only while the service runs or a crash report waits to be sent.
 Unpairing (`musegadget unpair`, the Muse removing the device, a revoked
 token) removes everything there but `config.KEEP_FILES` (the identity, the SDK
-token, that run record without a crash report waiting in it, and the pairing
-lock), so a file added later goes with the owner too; the pairing goes last.
+token, the run record's file, and the pairing lock; a crash report waiting in
+it, or the record a stopped service left, goes with the owner), so a file
+added later goes with the owner too; the pairing goes last.
 A running service follows the saved pairing (`config.pairing_owner()`): once
 it's removed or replaced from another process, local messages stop going to
 the old owner's session at once, the session ends and the service reads the

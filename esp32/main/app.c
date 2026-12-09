@@ -1707,6 +1707,12 @@ static void handle_device_token_revoked_unlocked(const char *context) {
     s_last_vm_auth_refusal_us = 0;
     s_vm_auth_refresh_interval_us = VM_AUTH_REFRESH_RETRY_INTERVAL_US;
     s_vm_auth_refusals = 0;
+    // A Wi-Fi setup's staged credentials refused before its commit (its VM check): nobody was set up, so nothing set
+    // by hand goes; only what it staged does (the setup's failure clears it too).
+    if (!config_setup_complete_or_unreadable() && config_setup_staged_or_unreadable()) {
+        if (!config_clear_pairing()) ESP_LOGE(TAG, "%s: the staged setup's deletion could not be verified", context);
+        return;
+    }
     // Before the pairing's erase: the deferred unpair may not come before a restart. Not recorded: the pairing stays
     // for the deferred unpair, which asks again.
     if (!owner_data_forget_making_room(context, false, true)) {
@@ -3093,9 +3099,11 @@ static void boot_finish_late(bool setup_complete) {
     // A marker that can't be read counts as set up: a still-paired owner keeps their lock.
     if (setup_complete || config_setup_complete_or_unreadable() || !owner_data_late_owed()) return;
     ESP_LOGW(TAG, "an owner change's last part was cut short: finishing it");
-    // What a component wrote back between its forget and the cut goes too, as its restart would have taken it.
+    // What a component wrote back between its forget and the cut goes too, as its restart would have taken it; not
+    // all erased, the late part stays owed for the next boot to try both again.
     if (!owner_data_sweep_early()) {
-        ESP_LOGE(TAG, "what was written back after the last owner's forget wasn't all erased");
+        ESP_LOGE(TAG, "what was written back after the last owner's forget wasn't all erased: the next boot tries again");
+        return;
     }
     if (!passcode_forget("an owner change cut short")) {
         ESP_LOGE(TAG, "the last owner's passcode, face or settings weren't all erased: the next boot tries again");

@@ -240,6 +240,7 @@ class Service:
         return await session.run(stop)
 
     async def _session(self, vm: dict, pairing: dict) -> tuple[Outcome, float]:
+        self._owner_gone = False   # this attempt's own: a VM it can't name backs off as any failure does
         if not muse_api.vm_session_id(vm):
             log.warning("the VM chosen has no id a session can name; trying again later")
             return Outcome.CLOSED, 0.0
@@ -551,15 +552,22 @@ class Service:
         if session is None:
             return {"ok": False, "error": "not connected to the Muse"}
         if image is not None:
-            def send():
+            def deliver():
                 log.info("forwarding a %d-character message and an image to the Muse", len(message))
                 return session.send_image(
                     image_bytes, image["mime_type"], session_id,
                     message=message, filename=image.get("filename") or None)
         else:
-            def send():
+            def deliver():
                 log.info("forwarding a %d-character message to the Muse", len(message))
                 return session.send_chat(message, session_id)
+
+        async def send():
+            # A wait for the chat or its subscription may outlast the pairing: the message goes only to the session
+            # of the pairing there is when it does.
+            if self._routable() is not session:
+                raise ConnectionError("the pairing changed before the message went; it was not sent")
+            return await deliver()
         if wait is None:
             return await send()
         return await self._send_and_wait(session, send, session_id, float(wait))
