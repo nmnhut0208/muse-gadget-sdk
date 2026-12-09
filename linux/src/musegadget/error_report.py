@@ -94,7 +94,34 @@ def mark_sent(directory: Path | None = None) -> None:
         _save(saved, directory)
 
 
+def run_alive(run: object) -> bool:
+    """Whether the service that wrote this run record is still running: no fault recorded (one that escaped ends it),
+    this boot's, its pid alive."""
+    if not isinstance(run, dict) or "fault" in run:
+        return False
+    boot_id = _boot_id()
+    pid = run.get("pid")
+    return (bool(boot_id) and run.get("boot_id") == boot_id and type(pid) is int and pid > 0
+            and (pid == os.getpid() or _is_running(pid)))
+
+
 def _begin_run(version: str, directory: Path | None) -> None:
+    # Under the pairing's lock: an owner change (config.forget_owner(), save_pairing()) never lands between the read
+    # below and its save, which would bring the last owner's report back. No lock to be had (a state directory that
+    # can't be made): the run goes on without it, as it does without its record.
+    try:
+        lock = config.owner_lock(directory)
+        lock.__enter__()
+    except OSError:
+        _begin_run_locked(version, directory)
+        return
+    try:
+        _begin_run_locked(version, directory)
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def _begin_run_locked(version: str, directory: Path | None) -> None:
     global _started
     _started = time.monotonic()
     saved = _load(directory)

@@ -2733,6 +2733,11 @@ static void on_provision(const char *ssid, const char *password,
         setup_fail_for_session("storage", "error_storage", "", session_generation);
         goto done;
     }
+#if CONFIG_HOMEHUB_ERROR_REPORT
+    // A crash report from before this setup is nobody's to send: the VM check below opens the new owner's session,
+    // which would send it once registered.
+    error_report_discard();
+#endif
 #endif
     // Before the token pair: once Wi-Fi and tokens are in NVS, a reboot
     // promotes them to a finished setup (the legacy-pair path in app_run), so
@@ -5732,10 +5737,15 @@ void app_run(void) {
     // A gadget's token-only setup skipped Wi-Fi on purpose (written before its
     // tokens, so a partial one never looks like a Wi-Fi pair).
     bool wifi_skipped = config_wifi_skipped();
-    switch (setup_boot_action(setup_complete, provisioned, have_wifi, credentials_absent,
-                              CONFIG_HOMEHUB_WIFI_SSID[0] != '\0', WIFI_WITHOUT_PAIRING,
-                              atomic_load(&s_ota_pending_verify), wifi_skipped, GADGET_PROOF,
-                              config_setup_staged_or_unreadable())) {
+    // A Wi-Fi setup's staged mark that can't be read: the pair is neither promoted (it may be staged) nor cleared (it
+    // may be a pair from older firmware); the next boot reads the mark again.
+    config_key_lookup_t staged = config_key_lookup(SETUP_STAGED_KEY);
+    setup_boot_action_t boot_action = setup_boot_action(setup_complete, provisioned, have_wifi, credentials_absent,
+                                                        CONFIG_HOMEHUB_WIFI_SSID[0] != '\0', WIFI_WITHOUT_PAIRING,
+                                                        atomic_load(&s_ota_pending_verify), wifi_skipped, GADGET_PROOF,
+                                                        staged == CONFIG_KEY_FOUND);
+    if (staged == CONFIG_KEY_LOOKUP_ERROR && boot_action == SETUP_BOOT_MARK_COMPLETE) boot_action = SETUP_BOOT_KEEP;
+    switch (boot_action) {
         case SETUP_BOOT_MARK_COMPLETE:
             setup_complete = config_mark_setup_complete();
             break;

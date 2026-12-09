@@ -242,6 +242,16 @@ int main(void) {
 }
 """)
 
+    def test_a_first_setups_vm_check_never_carries_a_report_from_before_it(self) -> None:
+        # The VM check opens the new owner's session, which sends a waiting report once registered: one from before the
+        # setup goes as soon as the setup is staged, before that check.
+        source = (ROOT / "main" / "app.c").read_text()
+        body = source[source.index("static void on_provision("):]
+        staged = body.index("if (!config_mark_setup_staged()) {")
+        self.assertLess(staged, body.index("error_report_discard();", staged))
+        self.assertLess(body.index("error_report_discard();", staged),
+                        body.index("connect_preferred_vm_with_gate_held(session_generation)"))
+
     def test_server_unpair_drops_a_waiting_report_before_answering(self) -> None:
         self.run_harness(["static cJSON *queue_ws_control("], r"""
 static bool kept(ws_control_action_t action, bool wipe_ok, bool links_ok, bool task_ok) {

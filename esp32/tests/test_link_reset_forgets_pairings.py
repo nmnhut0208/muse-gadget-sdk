@@ -395,6 +395,15 @@ int main(void) {
     set_bonds();
     set_addr_records();
     assert(ble_server_forget_bonds() && nbonds == 0 && addr_records() == (CONFIG_BT_NIMBLE_NVS_PERSIST ? 0 : 3));
+    /* A record it can't read: nothing more goes, so the namespace still names them for the next try. */
+    set_bonds();
+    set_addr_records();
+    nvs_bonds = 2;
+    addr_read_fails = true;
+    bool forgot = ble_server_forget_bonds();
+    addr_read_fails = false;
+    assert(CONFIG_BT_NIMBLE_NVS_PERSIST ? (!forgot && nvs_bonds == 2 && addr_records() == 3 && nbonds == 3) : forgot);
+    nbonds = 0;
     nvs_bonds = 1;
     nvs_fails = true;   /* that erase failed: not forgotten */
     assert(!ble_server_forget_bonds() && nvs_bonds == 1);

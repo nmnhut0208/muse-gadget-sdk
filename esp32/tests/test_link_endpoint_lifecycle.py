@@ -144,7 +144,6 @@ static bool config_is_provisioned(void) { return provisioned; }
 static bool config_mark_setup_complete(void) { complete = true; return true; }
 static bool skipped;   /* a gadget's token-only setup: Wi-Fi skipped */
 static bool config_wifi_skipped(void) { return skipped; }
-static bool config_setup_staged_or_unreadable(void) { return false; }   /* a Wi-Fi setup's staged mark: none here */
 static bool config_clear_setup(void) {
     memset(stored, 0, sizeof(stored));
     complete = provisioned = skipped = false;
@@ -181,9 +180,12 @@ static bool clear_setup_credentials(setup_reset_scope_t scope) {
 }
 #define CONFIG_KEY_NOT_FOUND 0
 #define CONFIG_KEY_FOUND 1
+#define CONFIG_KEY_LOOKUP_ERROR 2
+typedef int config_key_lookup_t;
+#define SETUP_STAGED_KEY "setup_staged"
 #define GADGET_PROOF 0   /* app.c's: a Wi-Fi build here (no token proof key) */
 static int config_key_lookup(const char *key) {
-    (void)key;
+    if (!strcmp(key, SETUP_STAGED_KEY)) return CONFIG_KEY_NOT_FOUND;   /* a Wi-Fi setup's staged mark: none here */
     return provisioned ? 1 : CONFIG_KEY_NOT_FOUND;
 }
 static void forget_vm_session(void) { disconnects++; }

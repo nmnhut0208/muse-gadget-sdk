@@ -1905,10 +1905,12 @@ bool ble_server_forget_bonds(void) {
     if (ble_server_is_started()) {
 #if CONFIG_BT_NIMBLE_NVS_PERSIST
         // The address records first, through the store while their NVS copies still say which they are: a RAM copy
-        // left behind would be written back.
-        bool records = forget_addr_records_but(NULL);
-#else
-        bool records = true;
+        // left behind would be written back. One it couldn't read or delete: nothing more goes, so the namespace
+        // still names them for the next try.
+        if (!forget_addr_records_but(NULL)) {
+            ESP_LOGE(TAG, "couldn't forget the bonded phones' address records");
+            return false;
+        }
 #endif
         int rc = ble_store_clear();
         if (rc != 0) {
@@ -1918,7 +1920,7 @@ bool ble_server_forget_bonds(void) {
         /* NimBLE drops a bond from RAM before its NVS delete, so an earlier delete that failed can leave one in
          * flash that an empty RAM store no longer shows: erase the namespace too (RAM is empty, so they agree). An
          * image that keeps its bonds in RAM erases an earlier image's there. */
-        if (!forget_stored_bonds() || !records) {
+        if (!forget_stored_bonds()) {
             return false;
         }
         ESP_LOGI(TAG, "forgot all bonded phones");

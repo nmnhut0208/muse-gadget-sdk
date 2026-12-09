@@ -1403,6 +1403,21 @@ static void first_setup_never_keeps_a_hand_set_account(void) {
     CHECK(s_auth_oks == 0 && !has("setup_complete") && !has("access_token"), "VM refused: setup stored");
     CHECK(has("hand_token") && s_first_setup_forgets == 0, "VM refused: the hand-set account went");
 
+    // A pair from older firmware (tokens and Wi-Fi, no marker) whose staged mark can't be read: neither promoted (it
+    // may be staged) nor cleared (it may be that pair); the next boot that reads the mark takes it.
+    memset(s_nvs, 0, sizeof(s_nvs));
+    nvs_put("access_token", "access-old");
+    nvs_put("refresh_token", "refresh-old");
+    nvs_put("ssid", "home");
+    nvs_put("password", "wifi-secret");
+    s_read_fails = SETUP_STAGED_KEY;
+    boot();
+    s_read_fails = NULL;
+    CHECK(!s_boot_setup_complete && has("access_token") && !has("setup_complete"),
+          "an unreadable staged mark promoted or cleared a pair");
+    boot();
+    CHECK(s_boot_setup_complete && has("access_token"), "a pair from older firmware not taken once the mark reads");
+
     // Muse calls the staged token dead (a 401 on its refresh): still nobody set up, so nothing set by hand goes, and
     // no owner wipe runs for it.
     unset_device_with_a_hand_set_account();

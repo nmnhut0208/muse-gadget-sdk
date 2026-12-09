@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import asyncio
 import json
 import os
@@ -215,3 +217,41 @@ def test_the_service_sends_the_report_once_a_session_registers(state, monkeypatc
         asyncio.run(scenario())
     assert [message["method"] for message in sent] == ["link.error_report"]
     assert sent[0]["report"]["reason"] == "unhandled_exception"
+
+
+def test_a_crash_before_an_owner_change_is_never_reported_to_the_next_owner(state):
+    # The service crashed under one owner and was unpaired (or paired again) before it started again.
+    crash()
+    config.forget_owner()
+    with error_report.watch_run("0.2.0"):
+        pass
+    assert pending_report() is None
+
+
+def test_a_crash_after_an_owner_change_is_the_new_owners_to_hear_of(state):
+    # The service keeps running across the change: its record starts afresh, so a later crash is still reported.
+    with pytest.raises(ValueError):
+        with error_report.watch_run("0.1.0"):
+            config.forget_owner()
+            raise ValueError("after the change")
+    with error_report.watch_run("0.1.0"):
+        pass
+    report = pending_report()
+    assert report and report["reason"] == "unhandled_exception" and report["consecutive_count"] == 1
+
+
+def test_a_run_starts_under_the_pairings_lock(state, monkeypatch):
+    # An owner change never lands between the run start's read and its save, which would bring a report back.
+    entered = []
+    real = config.owner_lock
+
+    @contextlib.contextmanager
+    def lock(directory=None):
+        with real(directory):
+            entered.append(True)
+            yield
+    monkeypatch.setattr(config, "owner_lock", lock)
+    with error_report.watch_run("0.1.0"):
+        pass
+    assert entered
+

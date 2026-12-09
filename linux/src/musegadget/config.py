@@ -210,6 +210,7 @@ def forget_owner(directory: Path | None = None, *, pairing: dict | None = None) 
             _forget_owner_locked(directory)
         else:
             _drop_pending_report(directory)
+            delete_json(_NEXT_PAIRING_FILE, directory)   # a new pairing a cut stopped writing
             delete_json(PAIRING_FILE, directory)
     return True
 
@@ -242,15 +243,26 @@ def save_pairing(record: dict, directory: Path | None = None) -> None:
 
 
 def _drop_pending_report(directory: Path) -> None:
-    """A crash report waiting to be sent, and the run record a stopped or crashed service left (its next start would
-    make a report of it), are the last owner's: neither reaches the next one. A service running across the change
-    records nothing more for this run (error_report.py finds no run record)."""
+    """A crash report waiting to be sent, and what the run record holds of the last owner's time (a stopped or crashed
+    service's record, whose next start would make a report of it; a running one's fault and count), are the last
+    owner's: none reaches the next one. A service still running starts its record afresh, so a crash after the change
+    is the new owner's to hear of. Under owner_lock(), as error_report.py's run start is."""
     report = load_json(ERROR_REPORT_FILE, directory)
     if not isinstance(report, dict):
         return
-    dropped = report.pop("pending", None) is not None
-    dropped = report.pop("run", None) is not None or dropped
-    if not dropped:
+    changed = report.pop("pending", None) is not None
+    run = report.get("run")
+    if run is not None:
+        from . import error_report   # it imports this module
+        if isinstance(run, dict) and error_report.run_alive(run):
+            fresh = {k: run[k] for k in ("boot_id", "pid", "version") if k in run}
+            fresh["count"] = 0
+            changed = changed or fresh != run
+            report["run"] = fresh
+        else:
+            del report["run"]
+            changed = True
+    if not changed:
         return
     if report:
         save_json(ERROR_REPORT_FILE, report, directory)

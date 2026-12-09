@@ -215,3 +215,14 @@ def test_a_waiting_crash_report_goes_with_the_owner(tmp_path):
             else:
                 config.save_pairing({"access_token": "b", "refresh_token": "s"}, d)
             assert config.load_json(config.ERROR_REPORT_FILE, d) is None, (owned, change)
+
+
+def test_unpairing_a_directory_this_package_didnt_make_takes_a_pairing_cut_short_too(tmp_path):
+    # A new pairing a cut stopped writing (beside the old one) goes with the pairing, never left to be found later.
+    (tmp_path / "project.json").write_text("{}")
+    config.save_json(config.PAIRING_FILE, {"access_token": "a", "refresh_token": "r"}, tmp_path)
+    config.save_json(".pairing.next", {"access_token": "b", "refresh_token": "s"}, tmp_path)
+    config.forget_owner(tmp_path)
+    assert not (tmp_path / ".pairing.next").exists() and not (tmp_path / config.PAIRING_FILE).exists()
+    assert (tmp_path / "project.json").exists()
+
