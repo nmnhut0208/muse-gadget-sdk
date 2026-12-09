@@ -224,12 +224,24 @@ static void restart_after_setup_reset(void) {}
 #define VM_API_MAX_VMS 4
 typedef struct { const char *vm_name, *vm_url; } vm_info_t;
 static void ble_server_send_status(const char *s) { (void)s; }
-static bool config_set_str(const char *key, const char *value) { (void)key; (void)value; return true; }
+static char s_vm_url[64];   /* the VM device.set_vm chose, as kept */
+static bool config_set_str(const char *key, const char *value) {
+    if (!strcmp(key, "vm_url")) snprintf(s_vm_url, sizeof(s_vm_url), "%s", value);
+    return true;
+}
 static int fetch_vms_with_refresh_with_gate_held(vm_info_t *vms, int max) {
     (void)max;
     vms[0] = (vm_info_t){"vm-a", "wss://vm-a/"};
     vms[1] = (vm_info_t){"vm-b", "wss://vm-b/"};
-    return 2;
+    vms[2] = (vm_info_t){"vm-bare", "wss://vm-bare/"};   /* listed, with no id this device can use */
+    return 3;
+}
+/* vm_connect.h: an entry that can't supply both an id and its token is refused. */
+static bool vm_connect_params(const vm_info_t *vm, char *id, size_t cap, const char **token) {
+    if (!strcmp(vm->vm_name, "vm-bare")) return false;
+    snprintf(id, cap, "%s", vm->vm_name);
+    *token = "vm-token";
+    return true;
 }
 static const vm_info_t *vm_find_by_url(const vm_info_t *vms, int n, const char *url) {
     for (int i = 0; i < n; i++) if (!strcmp(vms[i].vm_url, url)) return &vms[i];
@@ -322,6 +334,18 @@ static void expect_b(const char *when) {
 }
 
 int main(void) {
+    /* device.set_vm to a listed VM this device can't use: refused before anything changes, so the session on the VM
+     * in use stays and the choice isn't kept. */
+    set_up("access-a");
+    s_vm_url[0] = '\0';
+    set_vm_with_gate_held("wss://vm-bare/");
+    if (!noise_ctrl_is_running() || !strstr(noise_running_session(), "vm-a") || s_vm_url[0]) {
+        fprintf(stderr, "device.set_vm to an unusable VM: the session is '%s', the choice kept '%s'\n",
+                noise_running_session(), s_vm_url);
+        return 1;
+    }
+    noise_ctrl_disconnect();
+
 #if CONFIG_MUSE_ENABLED
     /* Napped with account A's session; a token-only re-setup hands over account B's tokens; Wi-Fi comes back. */
     set_up("access-a");

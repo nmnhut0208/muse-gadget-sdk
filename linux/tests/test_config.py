@@ -14,7 +14,9 @@
 
 from __future__ import annotations
 
+import errno
 import os
+from pathlib import Path
 
 import pytest
 
@@ -225,6 +227,37 @@ def test_unpairing_a_directory_this_package_didnt_make_takes_a_pairing_cut_short
     config.forget_owner(tmp_path)
     assert not (tmp_path / ".pairing.next").exists() and not (tmp_path / config.PAIRING_FILE).exists()
     assert (tmp_path / "project.json").exists()
+
+
+def test_a_new_pairing_that_cant_take_the_old_ones_place_leaves_no_pairing(tmp_path, monkeypatch):
+    # The earlier owner's files went before the last step: if the new pairing can't be put in place, the old pairing
+    # goes too (as an unpair leaves the device), never kept without its files.
+    _owned(tmp_path)
+    config.save_json(config.PAIRING_FILE, {"access_token": "a", "refresh_token": "r"}, tmp_path)
+    (tmp_path / "notes.txt").write_text("the earlier owner's")
+    real = os.replace
+
+    def replace(src, dst):
+        if Path(dst).name == config.PAIRING_FILE:
+            raise OSError(errno.EIO, "final step")
+        return real(src, dst)
+    monkeypatch.setattr(config.os, "replace", replace)
+    with pytest.raises(OSError):
+        config.save_pairing({"access_token": "b", "refresh_token": "s"}, tmp_path)
+    assert not (tmp_path / config.PAIRING_FILE).exists() and not (tmp_path / ".pairing.next").exists()
+    assert not (tmp_path / "notes.txt").exists()
+
+
+@pytest.mark.parametrize("change", ["unpair", "pair"])
+def test_a_crash_record_that_cant_be_read_goes_at_an_owner_change(tmp_path, change):
+    # It can't be told from a report waiting for the last owner, so it never stays to be read later for the next.
+    config.save_json(config.PAIRING_FILE, {"access_token": "a", "refresh_token": "r"}, tmp_path)
+    (tmp_path / config.ERROR_REPORT_FILE).write_bytes(b'{"pending": {"reason": "pan')
+    if change == "unpair":
+        config.forget_owner(tmp_path)
+    else:
+        config.save_pairing({"access_token": "b", "refresh_token": "s"}, tmp_path)
+    assert not (tmp_path / config.ERROR_REPORT_FILE).exists()
 
 
 @pytest.mark.parametrize("change", ["unpair", "pair"])

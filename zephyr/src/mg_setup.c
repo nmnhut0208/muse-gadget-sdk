@@ -161,8 +161,9 @@ static int owner_name_cb(const char *name, size_t len, settings_read_cb read_cb,
 }
 
 /* Erased, listed again until a listing finds none, then the ones this app writes looked up by name (a listing can end
- * early, mg_setup_store.c listed_whole()), then the live copies reset (mg_app_owner_forget()) before anything could
- * save them again. Non-zero: one wasn't erased, or might not have been. */
+ * early, mg_setup_store.c listed_whole(); the host suite's owner_keys_check holds known[] to every mg/ key the
+ * firmware writes), then the live copies reset (mg_app_owner_forget()) before anything could save them again.
+ * Non-zero: one wasn't erased, or might not have been. */
 static int forget_owner_settings(void)
 {
 	static const char *const known[] = {"mg/cfg", "mg/clk", "mg/crash"};

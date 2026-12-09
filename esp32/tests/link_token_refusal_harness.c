@@ -418,6 +418,8 @@ static __attribute__((unused)) void owner_data_sweep_before_answer(void) {}
 static int s_first_setup_forgets;
 static bool s_in_provision;   // on_provision runs (its VM check comes before the commit on a build that checks one)
 static bool s_owner_forget_fails;
+static jmp_buf s_power_cut;
+static bool s_cut_after_forget;   // a power cut once what was set by hand is gone, before the setup marker
 static bool owner_change_forget(const char *why, bool keep_phone, bool owned) {
     (void)why;
     CHECK(keep_phone && !owned, "a first setup dropped the setting-up phone's bond, or took it for an owner's");
@@ -428,6 +430,7 @@ static bool owner_change_forget(const char *why, bool keep_phone, bool owned) {
     if (s_owner_forget_fails) return false;
     int i = nvs_find("hand_token");
     if (i >= 0) s_nvs[i].used = false;
+    if (s_cut_after_forget) longjmp(s_power_cut, 1);
     return true;
 }
 
@@ -525,7 +528,6 @@ static void setup_fail_for_session(const char *stage, const char *status, const 
     ble_server_send_pairing_status(status, session_generation);
 }
 // A power cut once the setup's tokens are stored: the next session check never returns.
-static jmp_buf s_power_cut;
 static bool s_cut_after_tokens;
 static bool require_provisioning_pairing_session(uint32_t session_generation) {
     (void)session_generation;
@@ -1485,6 +1487,39 @@ static void first_setup_never_keeps_a_hand_set_account(void) {
     CHECK(!s_boot_setup_complete && !has("access_token") && !has(SETUP_STAGED_KEY),
           "the mark read: boot took a staged setup");
     CHECK(has("hand_token") && has("pick") && s_first_setup_forgets == 0, "the mark read: what was set by hand went");
+
+    // Power lost once the commit began, after what was set by hand went and before the setup marker: the boot
+    // finishes the setup, never dropping it with what was set by hand already gone.
+    unset_device_with_a_hand_set_account();
+    s_cut_after_forget = true;
+    if (!setjmp(s_power_cut)) {
+        provision(NULL);
+        CHECK(false, "no cut");
+    }
+    s_cut_after_forget = false;
+    s_in_provision = false;
+    CHECK(!has("setup_complete") && !has("hand_token") && has("access_token"), "commit cut: fixture");
+    boot();
+    CHECK(s_boot_setup_complete && s_boot_provisioned && has("setup_complete") && has("access_token")
+          && !has(SETUP_STAGED_KEY), "commit cut: boot dropped a setup whose commit began");
+    // Its erase failing at that boot: neither finished nor dropped, and its tokens unused; the next boot finishes it.
+    unset_device_with_a_hand_set_account();
+    s_cut_after_forget = true;
+    if (!setjmp(s_power_cut)) {
+        provision(NULL);
+        CHECK(false, "no cut");
+    }
+    s_cut_after_forget = false;
+    s_in_provision = false;
+    s_owner_forget_fails = true;
+    boot();
+    s_owner_forget_fails = false;
+    CHECK(!s_boot_setup_complete && has("access_token") && has(SETUP_STAGED_KEY),
+          "commit cut, erase failing: the setup dropped");
+    CHECK(!s_boot_provisioned && !config_is_provisioned(), "commit cut, erase failing: its tokens used");
+    boot();
+    CHECK(s_boot_setup_complete && has("setup_complete") && !has(SETUP_STAGED_KEY),
+          "commit cut: the next boot didn't finish it");
 
 #if !PAIR_THEN_RESTART
     // The VM check fails (no VM it can use, Muse refusing the tokens, a captive portal): nothing was set up, so nothing

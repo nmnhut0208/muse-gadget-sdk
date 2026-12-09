@@ -469,11 +469,12 @@ run_command=...)` is one encrypted session with a Muse VM.
   `stop` is set or the link ends. It returns an `Outcome`.
 - `run_command(name, params, timeout_ms)` is the synchronous callback, with
   the same threading and result contract as `Service.run_command`.
-- `send_guard`, optional, is called under the send lock right before
-  anything is encrypted; when it returns false the send raises
-  `ConnectionError` and nothing goes. `Service` passes its pairing check, so
-  nothing reaches the Muse of a pairing that was removed or replaced, not even
-  a send that was waiting for the lock.
+- `owner_guard`, optional, is called under the send lock right before
+  anything is encrypted, and before a command Muse sent starts; when it
+  returns false the send raises `ConnectionError` and nothing goes, and the
+  command doesn't run. `Service` passes its pairing check, so nothing reaches
+  the Muse of a pairing that was removed or replaced, and none of its
+  commands runs, not even one that was waiting for the lock or a slot.
 - `registered` is an `asyncio.Event` that is set once Muse accepts the device.
   It clears when the session ends.
 - `muse_name` is the name the user gave their Muse, or `None`. The session

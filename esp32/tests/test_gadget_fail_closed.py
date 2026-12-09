@@ -249,7 +249,11 @@ class AnOwnerChangesCleanupSurvivesACut(unittest.TestCase):
         wifi_commit = provision[provision.index('stop_setup_ble("provision");'):]
         self.assertLess(wifi_commit.index("if (owner_data_restart_owed()) {"),
                         wifi_commit.index("restart_after_setup_reset();"))
-        self.assertEqual(APP.count("owner_change_forget(\""), 4)   # a re-setup's commit, its replay, a first setup's two
+        # A re-setup's commit, its replay, a gadget first setup's; a Wi-Fi first setup's goes through its staged commit
+        # (finish_staged_commit(), which a boot that finds the commit cut short runs too).
+        self.assertEqual(APP.count("owner_change_forget(\""), 3)
+        self.assertIn("if (!owner_change_forget(why, true, false)) return false;",
+                      fn(APP, "static bool finish_staged_commit(const char *why) {"))
         # A first setup's runs on every image: neither call is under a Muse-only #if.
         first = commit[:commit.index("if (!config_mark_setup_complete()) return false;")]
         self.assertIn('if (!resetup && !owner_change_forget("Link setup", true, false)) return false;', first)

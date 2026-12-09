@@ -184,6 +184,7 @@ int main(void) {
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #define MYNEWT_VAL(x) 4
 #define BLE_HS_CONN_HANDLE_NONE 0xffff
@@ -261,6 +262,9 @@ static int corrupt0, corrupt_at;
  * it couldn't read never loaded them. The namespace erase takes them. */
 static bool nvs_only;
 static bool corrupt_sec;   /* peer_sec_3 a blob that fails to read */
+/* An earlier image's with room for more bonds than this one's 4: an earlier phone's (0xA's) bond and address record at
+ * index 5, which this image never restores and that image would. */
+static bool nvs_beyond;
 static esp_err_t nvs_erase_all(nvs_handle_t h) {
     (void)h;
     if (nvs_fails) return 0x1105;
@@ -268,6 +272,7 @@ static esp_err_t nvs_erase_all(nvs_handle_t h) {
     corrupt0 = 0;
     nvs_only = false;
     corrupt_sec = false;
+    nvs_beyond = false;
     return ESP_OK;
 }
 static esp_err_t nvs_commit(nvs_handle_t h) { (void)h; return ESP_OK; }
@@ -279,7 +284,8 @@ static esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t
     (void)h;
     int i = -1;
     if (corrupt_sec && !strcmp(key, "peer_sec_3")) return 0x1105;
-    if (nvs_only && (!strcmp(key, "peer_sec_4") || !strcmp(key, "rpa_rec_4"))) {
+    if ((nvs_only && (!strcmp(key, "peer_sec_4") || !strcmp(key, "rpa_rec_4")))
+        || (nvs_beyond && (!strcmp(key, "peer_sec_5") || !strcmp(key, "rpa_rec_5")))) {
         bool rpa = key[0] == 'r';
         size_t want = rpa ? sizeof(struct ble_store_value_rpa_rec) : sizeof(struct ble_store_value_sec);
         assert(*len >= want);
@@ -309,6 +315,46 @@ static esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *out, size_t
     *len = sizeof(addr_rec[i]);
     return ESP_OK;
 }
+/* NVS's listing of NimBLE's namespace (nvs_entry_find_in_handle()): every blob nvs_get_blob() above has. */
+typedef int nvs_type_t;
+#define NVS_TYPE_BLOB 0x42
+typedef struct { char namespace_name[16]; char key[16]; nvs_type_t type; } nvs_entry_info_t;
+struct fake_iterator { char keys[16][16]; int n, at; };
+typedef struct fake_iterator *nvs_iterator_t;
+static struct fake_iterator s_listing;
+static esp_err_t nvs_entry_find_in_handle(nvs_handle_t h, nvs_type_t type, nvs_iterator_t *it) {
+    (void)h;
+    assert(type == NVS_TYPE_BLOB);
+    struct fake_iterator *l = &s_listing;
+    l->n = l->at = 0;
+    for (int i = 0; i < 5; i++) {
+        if (addr_used[i] && nvs_copy[i] != 1) snprintf(l->keys[l->n++], 16, "rpa_rec_%d", i);
+    }
+    if (corrupt0) snprintf(l->keys[l->n++], 16, "rpa_rec_%d", corrupt_at);
+    if (corrupt_sec) snprintf(l->keys[l->n++], 16, "peer_sec_3");
+    if (nvs_only) {
+        snprintf(l->keys[l->n++], 16, "peer_sec_4");
+        snprintf(l->keys[l->n++], 16, "rpa_rec_4");
+    }
+    if (nvs_beyond) {
+        snprintf(l->keys[l->n++], 16, "peer_sec_5");
+        snprintf(l->keys[l->n++], 16, "rpa_rec_5");
+    }
+    *it = l->n ? l : NULL;
+    return l->n ? ESP_OK : ESP_ERR_NVS_NOT_FOUND;
+}
+static esp_err_t nvs_entry_info(nvs_iterator_t it, nvs_entry_info_t *info) {
+    memset(info, 0, sizeof(*info));
+    snprintf(info->key, sizeof(info->key), "%s", it->keys[it->at]);
+    info->type = NVS_TYPE_BLOB;
+    return ESP_OK;
+}
+static esp_err_t nvs_entry_next(nvs_iterator_t *it) {
+    if (++(*it)->at < (*it)->n) return ESP_OK;
+    *it = NULL;
+    return ESP_ERR_NVS_NOT_FOUND;
+}
+static void nvs_release_iterator(nvs_iterator_t it) { (void)it; }
 /* The live store's own listing of them (RAM); unlisted: a NimBLE whose "any address" key matches none. */
 static bool store_unlisted;
 static int ble_store_iterate(int obj_type, int (*cb)(int, union ble_store_value *, void *), void *cookie) {
@@ -438,6 +484,13 @@ int main(void) {
     nvs_only = true;
     assert(!ble_server_forget_bonds_but_connected());
     assert(ble_server_forget_bonds() && nbonds == 0 && !nvs_only);
+    /* An earlier phone's bond an image with room for more bonds kept past this one's (index 5): this image never
+     * restores it but that one would, so keeping the new phone can't be verified either, and the erase takes it. */
+    set_bonds();
+    set_addr_records();
+    nvs_beyond = true;
+    assert(!ble_server_forget_bonds_but_connected());
+    assert(ble_server_forget_bonds() && nbonds == 0 && !nvs_beyond);
     /* A bond blob it can't read can't be told apart from an earlier phone's: false too, and the erase takes it. */
     set_bonds();
     set_addr_records();

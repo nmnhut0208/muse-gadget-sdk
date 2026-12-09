@@ -1937,39 +1937,49 @@ static bool addr_records_cleared_but(const ble_addr_t *keep) {
     return false;
 }
 
-// Whether NimBLE's namespace holds, at the indices it restores at boot (1..MAX_BONDS), no bond (our or the peer's
-// keys) and no address record but the kept phone's. A boot whose restore stopped at a blob it couldn't read leaves
-// the rest in NVS only, where the live store doesn't show them and a later boot would restore them. A blob it can't
-// read can't be told apart from an earlier phone's: false too (the caller forgets them all, and the namespace erase
-// takes it).
+// Whether NimBLE's namespace holds no bond (our or the peer's keys) and no address record but the kept phone's, at
+// any index a boot restores (1 and up): every entry is listed, so one an image with room for more bonds wrote, past
+// this image's MAX_BONDS, counts too (that image would restore it). A boot whose restore stopped at a blob it couldn't
+// read leaves the rest in NVS only, where the live store doesn't show them and a later boot would restore them. A blob
+// it can't read can't be told apart from an earlier phone's, and a listing that fails can't show there's none: false
+// (the caller forgets them all, and the namespace erase takes them).
 static bool nvs_bonds_only_for(const ble_addr_t *keep) {
-    static const char *const families[] = {"our_sec", "peer_sec", "rpa_rec"};
+    static const char *const families[] = {"our_sec_", "peer_sec_", "rpa_rec_"};
     nvs_handle_t h;
     esp_err_t err = nvs_open("nimble_bond", NVS_READONLY, &h);
     if (err == ESP_ERR_NVS_NOT_FOUND) return true;   // never written: none
     if (err != ESP_OK) return false;
     bool only = true;
-    for (size_t f = 0; only && f < sizeof(families) / sizeof(families[0]); f++) {
-        bool rpa = f == 2;
-        for (int i = 1; only && i <= MYNEWT_VAL(BLE_STORE_MAX_BONDS); i++) {
-            char key[16];
+    nvs_iterator_t it = NULL;
+    err = nvs_entry_find_in_handle(h, NVS_TYPE_BLOB, &it);
+    while (only && err == ESP_OK) {
+        nvs_entry_info_t info;
+        err = nvs_entry_info(it, &info);
+        for (size_t f = 0; err == ESP_OK && f < sizeof(families) / sizeof(families[0]); f++) {
+            size_t n = strlen(families[f]);
+            if (strncmp(info.key, families[f], n) != 0) continue;
+            char *end = NULL;
+            long i = strtol(info.key + n, &end, 10);
+            if (end == info.key + n || *end != '\0' || i < 1) break;   // an index no boot restores
+            bool rpa = f == 2;
             union {
                 struct ble_store_value_sec sec;
                 struct ble_store_value_rpa_rec rpa;
             } v;
             size_t len = sizeof(v);
-            snprintf(key, sizeof(key), "%s_%d", families[f], i);
-            err = nvs_get_blob(h, key, &v, &len);
-            if (err == ESP_ERR_NVS_NOT_FOUND) continue;
-            if (err != ESP_OK || len != (rpa ? sizeof(v.rpa) : sizeof(v.sec))) {
+            esp_err_t got = nvs_get_blob(h, info.key, &v, &len);
+            if (got != ESP_OK || len != (rpa ? sizeof(v.rpa) : sizeof(v.sec))) {
                 only = false;
             } else {
                 only = ble_addr_cmp(rpa ? &v.rpa.peer_addr : &v.sec.peer_addr, keep) == 0;
             }
+            break;
         }
+        if (only && err == ESP_OK) err = nvs_entry_next(&it);
     }
+    nvs_release_iterator(it);
     nvs_close(h);
-    return only;
+    return only && err == ESP_ERR_NVS_NOT_FOUND;   // listed to its end
 }
 #endif
 

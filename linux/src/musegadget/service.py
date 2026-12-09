@@ -253,7 +253,7 @@ class Service:
             run_command=self.run_command,
             invoke_slots=self._invoke_slots,
             # Nothing goes on it once its pairing is removed or replaced, even a send that was waiting for the lock.
-            send_guard=lambda: self._pairing_is(owner),
+            owner_guard=lambda: self._pairing_is(owner),
         )
         log.info("connecting to %s", vm["vm_name"] or vm["vm_id"])
         started = time.monotonic()

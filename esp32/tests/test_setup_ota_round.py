@@ -717,7 +717,7 @@ class SetupOtaRoundTest(unittest.TestCase):
         run = function_source(APP.read_text(), "void app_run(void)")
         decide = run.index("setup_boot_action_t boot_action = setup_boot_action(setup_complete, provisioned, have_wifi,")
         self.assertIn("atomic_load(&s_ota_pending_verify), wifi_skipped, GADGET_PROOF,", run[decide:decide + 500])
-        self.assertIn("staged == CONFIG_KEY_FOUND);", run[decide:decide + 600])
+        self.assertIn("staged == CONFIG_KEY_FOUND && !commit_owed);", run[decide:decide + 600])
         self.assertIn("switch (boot_action) {", run[decide:])
         self.assertLess(run.index("atomic_store(&s_ota_pending_verify, true);"), decide)
         ota_round = run[run.index("case SETUP_BOOT_CLEAR_OTA_ROUND:"):]

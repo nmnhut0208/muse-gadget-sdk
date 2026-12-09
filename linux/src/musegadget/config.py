@@ -244,19 +244,31 @@ def save_pairing(record: dict, directory: Path | None = None) -> None:
     unpair leaves them, so nothing an earlier owner or a hand-set gadget left reaches the new owner.
 
     The new pairing is written first beside the old one, so a write that fails leaves the old pairing and its files;
-    then the earlier owner's files go, then it takes the old one's place in one step. Cut short after the files went,
+    then the earlier owner's files go, then it takes the old one's place in one step (a step that fails drops both
+    pairings, as an unpair would, rather than leave the old one without its files). Cut short after the files went,
     the device is still paired to the old owner, with nothing of theirs left; the next pairing or unpair replaces or
     drops what was written. A running service sees the change (pairing_owner()) and moves to it."""
     directory = directory or state_dir()
     record = {**record, "pairing_id": secrets.token_hex(16)}
     with owner_lock(directory):
         save_json(_NEXT_PAIRING_FILE, record, directory)
-        if _owned(directory):
+        owned = _owned(directory)
+        if owned:
             _forget_owner_locked(directory, keep_pairing=True)
         else:
             _drop_pending_report(directory)
             _drop_pairing_copies(directory)   # the earlier owner's
-        os.replace(directory / _NEXT_PAIRING_FILE, directory / PAIRING_FILE)
+        try:
+            os.replace(directory / _NEXT_PAIRING_FILE, directory / PAIRING_FILE)
+        except OSError:
+            # Not put in place: the new pairing goes, and, with the earlier owner's files gone, so does their pairing,
+            # as an unpair leaves the device, rather than stay without them.
+            with contextlib.suppress(OSError):
+                delete_json(_NEXT_PAIRING_FILE, directory)
+            if owned:
+                with contextlib.suppress(OSError):
+                    delete_json(PAIRING_FILE, directory)
+            raise
 
 
 def _drop_pending_report(directory: Path) -> None:
@@ -266,6 +278,10 @@ def _drop_pending_report(directory: Path) -> None:
     is the new owner's to hear of. Under owner_lock(), as error_report.py's run start is."""
     report = load_json(ERROR_REPORT_FILE, directory)
     if not isinstance(report, dict):
+        # One there that can't be read now (or isn't a record) can't be told from a report waiting: it goes, never
+        # read later for the next owner.
+        if (directory / ERROR_REPORT_FILE).exists():
+            delete_json(ERROR_REPORT_FILE, directory)
         return
     changed = report.pop("pending", None) is not None
     run = report.get("run")

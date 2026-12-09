@@ -430,11 +430,11 @@ def test_send_chat_posts_a_device_attributed_message_on_the_same_session():
 
 
 def test_a_send_waiting_for_the_lock_goes_nowhere_once_its_guard_says_no():
-    # Service's pairing check (send_guard): a message queued behind another send while the pairing changed is never
+    # Service's pairing check (owner_guard): a message queued behind another send while the pairing changed is never
     # encrypted, so nothing reaches the old owner's Muse, and it uses no nonce: the next send decrypts.
     async def scenario():
         allowed = [True]
-        session, vm = make_session(lambda *a: {"ok": True}, [], send_guard=lambda: allowed[0])
+        session, vm = make_session(lambda *a: {"ok": True}, [], owner_guard=lambda: allowed[0])
         task = asyncio.ensure_future(session.run(asyncio.Event()))
         await vm.handshake()
         await vm.accept_control_stream()
@@ -457,6 +457,30 @@ def test_a_send_waiting_for_the_lock_goes_nowhere_once_its_guard_says_no():
             request.stream_id, ApplicationResponse(status=200, body=b"{}", end_body=True),
         ))
         await asyncio.wait_for(reply, 2)
+        task.cancel()
+
+    asyncio.run(scenario())
+
+
+def test_a_command_from_the_session_of_a_pairing_gone_never_runs():
+    # Service's pairing check (owner_guard): a link.invoke that arrives, or waits for its slot, after the pairing
+    # changed never reaches the executor; one that comes while it's still the saved pairing runs.
+    async def scenario():
+        allowed = [True]
+        ran = []
+        session, vm = make_session(lambda *a: ran.append(a) or {"ok": True}, [], owner_guard=lambda: allowed[0])
+        task = asyncio.ensure_future(session.run(asyncio.Event()))
+        await vm.handshake()
+        await vm.accept_control_stream()
+        await vm.next_message()  # link.register
+        allowed[0] = False   # the pairing changed
+        await vm.send_message({"method": "link.invoke", "id": "old", "command": "system.run", "params": {}})
+        await asyncio.sleep(0.1)
+        assert ran == []
+        allowed[0] = True
+        await vm.send_message({"method": "link.invoke", "id": "now", "command": "system.run", "params": {}})
+        result = await asyncio.wait_for(vm.next_message(), 2)
+        assert result["id"] == "now" and len(ran) == 1
         task.cancel()
 
     asyncio.run(scenario())

@@ -1461,6 +1461,19 @@ static bool gadget_commit_prepare(bool token_only, const char *access_token,
 }
 #endif
 
+#if !CONFIG_MUSE_GADGET_BLE_AUDIO
+// A Wi-Fi setup's commit from its staged mark's "commit" on (commit_setup(), or a boot that finds it cut short): what
+// was set by hand goes, then the setup marker, then the staged mark. False: not all of it, and the mark stays for the
+// next boot to finish.
+static bool finish_staged_commit(const char *why) {
+    if (!owner_change_forget(why, true, false)) return false;   // no phone connected at boot: all bonds go
+    if (!config_mark_setup_complete()) return false;
+    (void)config_erase_key(SETUP_STAGED_KEY);   // committed: the marker wins over it at boot
+    passcode_forget(why);
+    return true;
+}
+#endif
+
 // Runs under the pairing lock (link_pairing_commit_provisioning). The setup
 // marker goes last, so a power cut midway leaves a partial setup that boot
 // recovery erases; token-only setup writes its Wi-Fi-skipped marker first so
@@ -1526,13 +1539,12 @@ static bool commit_setup(void) {
     return true;
 #else
     // The setup's credentials are staged (on_provision) and its VM checked where the board checks one: what was set
-    // by hand on the unset gadget goes now, on every image, then the marker. A cut before the marker, the boot drops
-    // the staged credentials (setup_boot.h); a failed erase fails the setup.
-    if (!owner_change_forget("Link setup", true, false)) return false;
-    if (!config_mark_setup_complete()) return false;
-    (void)config_erase_key(SETUP_STAGED_KEY);   // committed: the marker wins over it at boot
-    passcode_forget("Link setup");
-    return true;
+    // by hand on the unset gadget goes now, on every image, then the marker. Its staged mark says the commit began
+    // first: a cut before that, the boot drops the staged credentials (setup_boot.h); a cut after it, what was set by
+    // hand is going and can't come back, so the boot finishes the setup (finish_staged_commit()). A failed erase
+    // fails the setup.
+    if (!config_mark_setup_committing()) return false;
+    return finish_staged_commit("Link setup");
 #endif
 }
 
@@ -2992,8 +3004,12 @@ static void set_vm_with_gate_held(const char *url) {
         goto done;
     }
     const vm_info_t *target = vm_find_by_url(vms, count, url);
-    if (!target) {
-        ESP_LOGE(TAG, "VM not found: %s", url);
+    // A listed VM this device can't name or has no token for (vm_connect.h) is refused as one not listed, before
+    // anything changes: the session on the VM in use stays, and no choice it could never connect to is kept.
+    char target_id[128];
+    const char *target_token = NULL;
+    if (!target || !vm_connect_params(target, target_id, sizeof(target_id), &target_token)) {
+        ESP_LOGE(TAG, "VM not found or not usable: %s", url);
         vm_list_free(vms, count);
         ble_server_send_status("vm_failed");
         ui_set_status("vm_failed");
@@ -5748,11 +5764,30 @@ void app_run(void) {
     // A Wi-Fi setup's staged mark that can't be read: the pair is neither promoted (it may be staged) nor cleared (it
     // may be a pair from older firmware); the next boot reads the mark again.
     config_key_lookup_t staged = config_key_lookup(SETUP_STAGED_KEY);
+    // A Wi-Fi setup cut short once its commit began (its mark says "commit": commit_setup()): what was set by hand
+    // was going, so the setup is finished here, never dropped. Not finished (a failed erase), or a mark whose value
+    // can't be read, it's neither finished nor dropped; the next boot tries again.
+    bool commit_owed = false;
+#if !CONFIG_MUSE_GADGET_BLE_AUDIO
+    if (!setup_complete && staged == CONFIG_KEY_FOUND) {
+        char mark[8] = {0};
+        commit_owed = !config_get_str(SETUP_STAGED_KEY, mark, sizeof(mark)) || !strcmp(mark, SETUP_STAGED_COMMITTING);
+        if (commit_owed && !strcmp(mark, SETUP_STAGED_COMMITTING)) {
+            ESP_LOGW(TAG, "a setup's commit was cut short; finishing it");
+            if (finish_staged_commit("a setup's commit cut short")) {
+                setup_complete = true;
+                commit_owed = false;
+                staged = config_key_lookup(SETUP_STAGED_KEY);
+            }
+        }
+    }
+#endif
     setup_boot_action_t boot_action = setup_boot_action(setup_complete, provisioned, have_wifi, credentials_absent,
                                                         CONFIG_HOMEHUB_WIFI_SSID[0] != '\0', WIFI_WITHOUT_PAIRING,
                                                         atomic_load(&s_ota_pending_verify), wifi_skipped, GADGET_PROOF,
-                                                        staged == CONFIG_KEY_FOUND);
+                                                        staged == CONFIG_KEY_FOUND && !commit_owed);
     if (staged == CONFIG_KEY_LOOKUP_ERROR && boot_action == SETUP_BOOT_MARK_COMPLETE) boot_action = SETUP_BOOT_KEEP;
+    if (commit_owed) boot_action = SETUP_BOOT_KEEP;   // its tokens stay unused until it's finished (below)
     switch (boot_action) {
         case SETUP_BOOT_MARK_COMPLETE:
             setup_complete = config_mark_setup_complete();

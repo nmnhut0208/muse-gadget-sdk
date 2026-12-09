@@ -983,6 +983,10 @@ bool config_mark_setup_staged(void) {
     return config_set_str(SETUP_STAGED_KEY, "1");
 }
 
+bool config_mark_setup_committing(void) {
+    return config_set_str(SETUP_STAGED_KEY, SETUP_STAGED_COMMITTING);
+}
+
 void config_withhold_credentials(void) {
     atomic_store(&s_credentials_withheld, true);
 }

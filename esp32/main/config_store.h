@@ -214,6 +214,10 @@ bool config_mark_wifi_skipped(void);
 bool config_mark_setup_staged(void);
 /* True when the mark is there or can't be read: a boot never promotes a pair it can't rule out as staged. */
 bool config_setup_staged_or_unreadable(void);
+/* The mark's value once the setup's commit has begun (app.c commit_setup()): what was set by hand goes from there, so
+ * a boot that finds it finishes the setup rather than drop it. */
+#define SETUP_STAGED_COMMITTING "commit"
+bool config_mark_setup_committing(void);
 
 // Re-provisioning a set-up gadget (protocols/README.md, Gadget setup v2): its
 // provisioning overwrites Link's setup keys (the tokens, the proof key, the
