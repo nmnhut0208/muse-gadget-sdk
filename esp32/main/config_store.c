@@ -647,6 +647,24 @@ bool config_writes_held(void) {
     return atomic_load(&s_owner_reset_reboot_required) || atomic_load(&s_owner_reset_blocked);
 }
 
+void config_hold_writes_until_restart(void) {
+    atomic_store(&s_owner_reset_reboot_required, true);
+}
+
+bool config_reset_restart_owed(void) {
+    if (read_owner_reset() == OWNER_RESET_FORGET_WIFI) return true;   // a record stored: boot finishes it
+    nvs_handle_t h;
+    if (nvs_open(NS, NVS_READONLY, &h) != ESP_OK) return false;   // can't tell: try again, never a restart for it
+    static const char *const tokens[] = {"access_token", "refresh_token", "auth_token"};
+    bool gone = true;
+    for (size_t i = 0; i < sizeof(tokens) / sizeof(tokens[0]) && gone; i++) {
+        size_t len = 0;
+        gone = nvs_get_str(h, tokens[i], NULL, &len) == ESP_ERR_NVS_NOT_FOUND;   // a read error isn't gone
+    }
+    nvs_close(h);
+    return gone;
+}
+
 bool config_resume_owner_reset(void) {
     return config_resume_owner_reset_forgetting(NULL);
 }

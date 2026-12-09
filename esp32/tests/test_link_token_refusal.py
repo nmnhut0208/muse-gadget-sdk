@@ -94,6 +94,8 @@ FUNCTIONS = (
     "static bool reset_setup_with_gate_held(",
     "static bool boot_forget_owner(",
     "static bool resume_owner_reset_at_boot(",
+    "static uint64_t token_digest(",
+    "static bool refused_pair_replaced_locked(",
     "static void boot_finish_late(",
     "static void on_unpair(",
     "static bool reset_setup_checked(",

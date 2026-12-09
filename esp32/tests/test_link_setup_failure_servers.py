@@ -95,10 +95,12 @@ static void session_tokens_release(void) {
     releases++;
 }
 typedef enum { SETUP_RESET_UNPAIR, SETUP_RESET_KEEP_DEVICE_KEY, SETUP_RESET_FAILED_SETUP } setup_reset_scope_t;
+static bool wipe_fails;   /* the erase fails part-way */
 static bool setup_wipe_to_clean(setup_reset_scope_t scope) {
     /* A failed setup's clean-up keeps its network; one that leaves the gadget with no owner (its old setup not put
      * back) is an unpair, the networks with it. */
     assert(scope == (rollback_fails ? SETUP_RESET_UNPAIR : SETUP_RESET_FAILED_SETUP));
+    if (wipe_fails) return false;
     stored_api[0] = stored_noise[0] = '\0';
     wiped = true;
     join_failure = "";
@@ -117,6 +119,8 @@ static bool forget_owner_live(bool keep_phone) { assert(wiped && !keep_phone); o
 static int restarts;
 static bool owner_data_restart_owed(void) { return owner_wipes > 0; }
 static void restart_after_setup_reset(void) { restarts++; }
+static bool s_unpair_took_part;   /* a fallback unpair that erased its tokens, then failed */
+static bool config_reset_restart_owed(void) { return s_unpair_took_part; }
 static void setup_window_lock_take(void) {}
 static void setup_window_lock_give(void) {}
 static bool link_pairing_session_is_current(uint32_t g) { (void)g; return true; }
@@ -183,6 +187,20 @@ int main(void) {
         rollback_fails = wipe_unrecorded = true;
         setup_fail_for_session(stages[i], "auth_failed", reasons[i], 1);
         assert(!wiped && stored_api[0] && journal_open && passcode_forgets == 0 && owner_links == 0);
+        /* ...and one whose unpair took in part (its tokens gone) before a later step failed restarts (writes are held
+         * until then), while one that took nothing doesn't. */
+        new_setup_live();
+        journal_open = true;
+        rollback_fails = wipe_fails = s_unpair_took_part = true;
+        setup_fail_for_session(stages[i], "auth_failed", reasons[i], 1);
+        assert(restarts == 1 && !strcmp(sent_status, "error_storage"));
+        new_setup_live();
+        journal_open = true;
+        rollback_fails = wipe_fails = true;
+        s_unpair_took_part = false;
+        setup_fail_for_session(stages[i], "auth_failed", reasons[i], 1);
+        assert(restarts == 0);
+        wipe_fails = false;
 #endif
         /* A first setup: wiped, and the defaults in RAM. */
         new_setup_live();

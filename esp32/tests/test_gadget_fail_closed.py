@@ -117,9 +117,10 @@ class ALateRevocationNeverUnpairsANewerPair(unittest.TestCase):
         f = fn(APP, "static bool ensure_access_token_ready_with_gate_held(")
         rev = f[f.index("if (rc == VM_API_ERR_REVOKED) {"):]
         self.assertIn("bool same = refresh_token_unchanged_locked(refresh);", rev)
-        self.assertIn('if (same) handle_device_token_revoked_unlocked("device token refresh");', rev)
+        self.assertIn('handle_device_token_revoked_unlocked("device token refresh");', rev)
         self.assertLess(rev.index("session_tokens_lock_take();"), rev.index("bool same = "))
-        self.assertLess(rev.index("if (same) handle_device_token_revoked_unlocked"), rev.index("session_tokens_lock_give();"))
+        self.assertLess(rev.index("if (same) {"), rev.index("handle_device_token_revoked_unlocked("))
+        self.assertLess(rev.index("handle_device_token_revoked_unlocked("), rev.index("session_tokens_lock_give();"))
         self.assertIn("access_expires_from(tokens.expires_in_s, tokens.server_date_s), refresh);", f)
 
 

@@ -178,9 +178,9 @@ typedef struct cJSON cJSON;
 static const char *TAG = "test";
 static bool s_report, s_wipe_ok, s_links_ok, s_task_ok;
 static int s_restarts;
-/* A failed erase leaves the pairing's tokens, unless it failed after them (s_tokens_gone). */
+/* A failed erase took nothing, unless it failed after the tokens went (s_tokens_gone). */
 static bool s_tokens_gone;
-static bool config_is_provisioned(void) { return !s_tokens_gone; }
+static bool config_reset_restart_owed(void) { return s_tokens_gone; }
 static atomic_bool s_unpair_pending __attribute__((unused));   /* device.unpair hands a failed one to the app task */
 static void setup_stage_set(const char *s) { (void)s; }
 /* Every unpair forgets the Wi-Fi driver's and Muse's copies of the network too (forget_wifi). */
