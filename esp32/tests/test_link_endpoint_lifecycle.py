@@ -144,6 +144,7 @@ static bool config_is_provisioned(void) { return provisioned; }
 static bool config_mark_setup_complete(void) { complete = true; return true; }
 static bool skipped;   /* a gadget's token-only setup: Wi-Fi skipped */
 static bool config_wifi_skipped(void) { return skipped; }
+static bool config_setup_staged_or_unreadable(void) { return false; }   /* a Wi-Fi setup's staged mark: none here */
 static bool config_clear_setup(void) {
     memset(stored, 0, sizeof(stored));
     complete = provisioned = skipped = false;
