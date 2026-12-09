@@ -18,11 +18,13 @@
 #include "mg_session.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/settings/settings.h>
 #if defined(CONFIG_MG_AUTOMATION) || defined(CONFIG_MG_BENCH_MODE)
 #include <zephyr/sys/printk.h>
 #endif
@@ -122,9 +124,75 @@ static void forget_clips(const char *why)
 #endif
 }
 
+/* What the owner left under mg/ beside the setup (the gadget's settings, the phone's clock offset, the last crash's
+ * breadcrumb): every key there but the setup's own store (erased by it) and the unit's power-off state, so a key
+ * added later goes with the owner too. */
+#define OWNER_NAMES_MAX 8
+
+struct owner_names {
+	char name[OWNER_NAMES_MAX][SETTINGS_MAX_NAME_LEN + 1];
+	int n;
+	bool more;
+};
+
+static bool kept_name(const char *name, const char *top)
+{
+	size_t n = strlen(top);
+
+	return strncmp(name, top, n) == 0 && (name[n] == '\0' || name[n] == '/');
+}
+
+static int owner_name_cb(const char *name, size_t len, settings_read_cb read_cb, void *cb_arg, void *param)
+{
+	ARG_UNUSED(len);
+	ARG_UNUSED(read_cb);
+	ARG_UNUSED(cb_arg);
+	struct owner_names *k = param;
+
+	if (!name || kept_name(name, "setup") || kept_name(name, "off")) {
+		return 0;
+	}
+	if (k->n == OWNER_NAMES_MAX) {
+		k->more = true;
+		return 0;
+	}
+	snprintf(k->name[k->n++], sizeof(k->name[0]), "mg/%s", name);
+	return 0;
+}
+
+/* Erased, then the live copies reset (mg_app_owner_forget()) before anything could save them again. Non-zero: one
+ * wasn't erased. */
+static int forget_owner_settings(void)
+{
+	static struct owner_names k; /* the setup's own work queue only */
+	int err = 0;
+
+	for (int pass = 0; pass < 4 && !err; pass++) {
+		memset(&k, 0, sizeof(k));
+		(void)settings_load_subtree_direct("mg", owner_name_cb, &k);
+		for (int i = 0; i < k.n; i++) {
+			int e = settings_delete(k.name[i]);
+
+			if (e && !err) {
+				err = e;
+			}
+		}
+		if (!k.more) {
+			break;
+		}
+	}
+	mg_app_owner_forget();
+	if (err) {
+		LOG_ERR("the last owner's settings not all erased (%d)", err);
+	}
+	return err;
+}
+
 /* Forget: the clips' mark first, so they go even after a power loss; with
  * no mark stored the setup stays. On every build with a clip store on the
- * board: one without the queue leaves the erase to the next image with it. */
+ * board: one without the queue leaves the erase to the next image with it.
+ * Then what the owner left beside the setup, before the setup itself, so a
+ * cut leaves the gadget set up for the next unpair to finish. */
 static int erase_setup(void)
 {
 #if defined(CONFIG_MG_CLIP_STORE)
@@ -135,6 +203,11 @@ static int erase_setup(void)
 		return err;
 	}
 #endif
+	int owner = forget_owner_settings();
+
+	if (owner) {
+		return owner;
+	}
 	return mg_setup_store_erase();
 }
 
@@ -1089,6 +1162,10 @@ static void handle_provision(const struct mg_json_obj *o)
 	mg_psa_wipe(dk, sizeof(dk));
 	mg_psa_wipe(kid, sizeof(kid));
 	forget_clips("set up again");
+	if (again) {
+		/* Another owner: what the last one left beside the setup goes too. */
+		(void)forget_owner_settings();
+	}
 	/* The old tokens, K and device key are gone: no proof made with them
 	 * stands, and no device session opened with them goes on. */
 	mg_token_proof_connection_reset();

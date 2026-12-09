@@ -390,15 +390,23 @@ static bool owner_data_restart_owed(void) { return s_owner_wipes > 0; }
 // A late part a power cut stopped once the pairing had gone (owner_data_late_owed()).
 static bool s_late_owed;
 static bool owner_data_late_owed(void) { return s_late_owed; }
+// What a component wrote back after the forget, before the cut, swept by the boot that finishes it.
+static int s_early_sweeps;
+static bool owner_data_sweep_early(void) { s_early_sweeps++; return true; }
+static __attribute__((unused)) void owner_data_sweep_before_answer(void) {}
 // A first Link setup forgets what was set by hand before it, on every image (owner_change_forget in app.c, its own
 // test test_link_reset_forgets_pairings.py): here the hand-set Muse account is the "hand_token" key. On the Wi-Fi
-// build, once the setup's Wi-Fi is saved and before its tokens are, and no owner before it owes a restart.
+// build, at the commit: its credentials staged and its VM checked, before its marker; no owner before it owes a
+// restart.
 static int s_first_setup_forgets;
+static bool s_in_provision;   // on_provision runs (its VM check comes before the commit on a build that checks one)
 static bool s_owner_forget_fails;
 static bool owner_change_forget(const char *why, bool keep_phone, bool owned) {
     (void)why;
     CHECK(keep_phone && !owned, "a first setup dropped the setting-up phone's bond, or took it for an owner's");
-    CHECK(has("ssid") && !has("access_token") && !has("refresh_token"), "forgot before the Wi-Fi or after the tokens");
+    CHECK(has("ssid") && has("access_token") && has(SETUP_STAGED_KEY) && !has("setup_complete"),
+          "forgot before the setup was staged, or after its commit");
+    CHECK(!s_in_provision || PAIR_THEN_RESTART || s_fetches > 0, "forgot before the VM check");
     s_first_setup_forgets++;
     if (s_owner_forget_fails) return false;
     int i = nvs_find("hand_token");
@@ -666,8 +674,10 @@ static void revoked_refresh_unpairs_but_keeps_wifi(void) {
 
     // Re-pairing needs only the app: Wi-Fi is already there.
     s_ble_connected = true;
+    CHECK(config_mark_setup_staged(), "re-pair staged, as on_provision stages it");
     CHECK(accept_pairing_credentials("access-new", "refresh-new", "user2"), "re-pair");
     CHECK(complete_setup_and_stop_ble("provision", 7), "complete");
+    CHECK(!has(SETUP_STAGED_KEY), "the staged mark outlived the commit");
     CHECK(has("setup_complete") && !strcmp(value_of("refresh_token"), "refresh-new"),
           "re-pair did not take");
     expect_wifi_kept("re-pair after revocation");
@@ -1263,9 +1273,11 @@ static void reboot_handles_each_state(void) {
     // unpaired and finishes it. One still set up (a reset that failed) keeps its owner's lock.
     reset_counters();
     s_passcode_forgets = 0;
+    s_early_sweeps = 0;
     s_late_owed = true;
     boot();
     CHECK(!s_boot_setup_complete && s_passcode_forgets == 1, "an unpaired boot left the last owner's lock");
+    CHECK(s_early_sweeps == 1, "an unpaired boot left what was written back before the cut");
     paired_device();
     s_passcode_forgets = 0;
     boot();
@@ -1316,10 +1328,11 @@ static void reboot_handles_each_state(void) {
 }
 
 // A first Wi-Fi setup forgets the Muse account set by hand, on every image (a
-// Link image's left for a later Muse one, which would prefer it), before it
-// stores its tokens, so a cut before its commit (promoted to set up at boot)
-// never keeps that account beside it; a setup that stops before them (an
-// update round) keeps it. auth_ok goes out only once the commit holds.
+// Link image's left for a later Muse one, which would prefer it), at its
+// commit: what it stores before is staged, so a cut before the commit drops
+// it at boot and keeps that account, never the two side by side; a setup that
+// stops (an update round, a VM check that fails) keeps it. auth_ok goes out
+// only once the commit holds.
 static void unset_device_with_a_hand_set_account(void) {
     memset(s_nvs, 0, sizeof(s_nvs));
     nvs_put("hand_token", "theirs");
@@ -1335,8 +1348,10 @@ static void unset_device_with_a_hand_set_account(void) {
 }
 
 static void provision(const char *ota_url) {
+    s_in_provision = true;
     on_provision("home", "wifi-secret", WIFI_KNOWN_AUTH_PSK, "access-new", "refresh-new", "user2", ota_url, false,
                  NULL, "https://api.example", "noise.example", NULL, NULL, "", 7);
+    s_in_provision = false;
 }
 
 static void first_setup_never_keeps_a_hand_set_account(void) {
@@ -1356,7 +1371,8 @@ static void first_setup_never_keeps_a_hand_set_account(void) {
     CHECK(!s_boot_setup_complete, "update: boot took a setup the update never finished");
     CHECK(has("hand_token") && s_first_setup_forgets == 0, "update: a setup that stopped forgot the hand-set account");
 
-    // Power lost once the tokens are stored, before the commit.
+    // Power lost once the tokens are stored, before the commit: staged, so boot drops them and keeps what was set by
+    // hand, never promoting them to a pair from older firmware beside it.
     unset_device_with_a_hand_set_account();
     s_cut_after_tokens = true;
     if (!setjmp(s_power_cut)) {
@@ -1364,10 +1380,22 @@ static void first_setup_never_keeps_a_hand_set_account(void) {
         CHECK(false, "no cut");
     }
     s_cut_after_tokens = false;
+    s_in_provision = false;
     CHECK(!has("setup_complete") && s_auth_oks == 0, "cut: setup committed");
     boot();
-    CHECK(s_boot_setup_complete, "cut: the stored setup not taken at boot");
-    CHECK(!has("hand_token"), "cut: boot kept the hand-set account");
+    CHECK(!s_boot_setup_complete && !has("access_token") && !has(SETUP_STAGED_KEY), "cut: boot took a staged setup");
+    CHECK(has("hand_token") && s_first_setup_forgets == 0, "cut: the hand-set account went with no setup");
+
+#if !PAIR_THEN_RESTART
+    // The VM check fails (no VM it can use, Muse refusing the tokens, a captive portal): nothing was set up, so nothing
+    // set by hand goes.
+    unset_device_with_a_hand_set_account();
+    s_fetch_vm_count = 0;   // the account lists no VM it can use
+    provision(NULL);
+    s_fetch_vm_count = 1;
+    CHECK(s_auth_oks == 0 && !has("setup_complete") && !has("access_token"), "VM refused: setup stored");
+    CHECK(has("hand_token") && s_first_setup_forgets == 0, "VM refused: the hand-set account went");
+#endif
 
     // The hand-set account can't be erased: the setup fails before storing its tokens, its Wi-Fi put back.
     unset_device_with_a_hand_set_account();

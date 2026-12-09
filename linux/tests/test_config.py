@@ -163,19 +163,49 @@ def test_a_new_pairing_starts_from_the_devices_files(tmp_path):
     config.save_json(config.PAIRING_FILE, {"access_token": "theirs"}, tmp_path)
     config.save_json("notes.json", {"x": 1}, tmp_path)
     config.save_pairing({"access_token": "mine"}, tmp_path)
-    assert config.load_json(config.PAIRING_FILE, tmp_path) == {"access_token": "mine"}
+    assert config.load_json(config.PAIRING_FILE, tmp_path)["access_token"] == "mine"
     assert config.load_json("notes.json", tmp_path) is None and config.load_json(config.IDENTITY_FILE, tmp_path) == {}
+    assert not (tmp_path / ".pairing.next").exists()
 
 
-def test_a_forced_pairing_that_fails_to_save_keeps_the_old_one(tmp_path, monkeypatch):
-    # The old pairing is replaced in one step: a write that fails leaves it, never neither.
+def test_a_forced_pairing_that_fails_to_save_keeps_the_old_one_and_its_files(tmp_path, monkeypatch):
+    # The new pairing is written before anything of the old owner's goes: a write that fails (a full disk) leaves the
+    # old pairing and its files, never one without the other.
     _owned(tmp_path)
-    config.save_json(config.PAIRING_FILE, {"access_token": "theirs"}, tmp_path)
+    config.save_pairing({"access_token": "theirs", "refresh_token": "r"}, tmp_path)
+    config.save_json("notes.json", {"note": "theirs"}, tmp_path)
+    old = config.load_json(config.PAIRING_FILE, tmp_path)
 
-    def broken(name, data, directory=None):
-        raise OSError("disk full")
-    monkeypatch.setattr(config, "save_json", broken)
+    def full(*args, **kwargs):
+        raise OSError(28, "no space")
+    monkeypatch.setattr(config.os, "replace", full)
     with pytest.raises(OSError):
-        config.save_pairing({"access_token": "mine"}, tmp_path)
-    assert config.load_json(config.PAIRING_FILE, tmp_path) == {"access_token": "theirs"}
+        config.save_pairing({"access_token": "mine", "refresh_token": "s"}, tmp_path)
+    monkeypatch.undo()
+    assert config.load_json(config.PAIRING_FILE, tmp_path) == old
+    assert config.load_json("notes.json", tmp_path) == {"note": "theirs"}
 
+
+def test_each_pairing_has_its_own_owner_whatever_its_tokens(tmp_path):
+    # What a running service follows (service.py): a new pairing is another owner; a token rotation isn't.
+    _owned(tmp_path)
+    config.save_pairing({"access_token": "a", "refresh_token": "r"}, tmp_path)
+    first = config.load_json(config.PAIRING_FILE, tmp_path)
+    rotated = {**first, "access_token": "b", "refresh_token": "s"}
+    assert config.pairing_owner(rotated) == config.pairing_owner(first)
+    config.save_pairing({"access_token": "a", "refresh_token": "r"}, tmp_path)
+    assert config.pairing_owner(config.load_json(config.PAIRING_FILE, tmp_path)) != config.pairing_owner(first)
+    assert config.pairing_owner(None) is None and config.pairing_owner({"refresh_token": "r"}) == "r"
+
+
+def test_a_waiting_crash_report_goes_with_the_owner(tmp_path):
+    # The run record stays (the service is running); the report of the last owner's crash isn't sent to the next.
+    for change in ("unpair", "pair"):
+        _owned(tmp_path)
+        config.save_json(config.PAIRING_FILE, {"access_token": "a", "refresh_token": "r"}, tmp_path)
+        config.save_json(config.ERROR_REPORT_FILE, {"run": {"version": "1"}, "pending": {"reason": "panic"}}, tmp_path)
+        if change == "unpair":
+            config.forget_owner(tmp_path)
+        else:
+            config.save_pairing({"access_token": "b", "refresh_token": "s"}, tmp_path)
+        assert config.load_json(config.ERROR_REPORT_FILE, tmp_path) == {"run": {"version": "1"}}, change

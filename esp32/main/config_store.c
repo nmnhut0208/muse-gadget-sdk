@@ -507,6 +507,7 @@ bool config_clear_pairing(void) {
         // A token-only setup's mark that it skipped Wi-Fi: the setup's, not the network's. Kept, an unpair that keeps
         // Wi-Fi would read as that setup cut short at the next boot, which clears the Wi-Fi saved since.
         "setup_wifi",
+        SETUP_STAGED_KEY,   // a Wi-Fi setup's staged mark goes with what it staged
     };
     journal_change_begin();   // the journal's marker and copies go too
     journal_state_t journal = journal_state();
@@ -566,7 +567,7 @@ bool config_store_owns(const char *key) {
     // this store's to keep: config_clear_pairing() erases it with the pairing, and every owner change's sweep does,
     // so a new owner's setup never starts from the last owner's VM.
     static const char *const own[] = {
-        "setup_complete", "rp_open", "tok_update", "owner_reset",
+        "setup_complete", "rp_open", "tok_update", "owner_reset", SETUP_STAGED_KEY,
     };
     for (size_t i = 0; i < REPROVISION_COUNT; i++) {
         if (!strcmp(key, REPROVISION_KEYS[i][0]) || !strcmp(key, REPROVISION_KEYS[i][1])) return true;
@@ -953,6 +954,14 @@ bool config_wifi_skipped(void) {
 
 bool config_mark_wifi_skipped(void) {
     return config_set_str(SETUP_WIFI_KEY, "skipped");
+}
+
+bool config_mark_setup_staged(void) {
+    return config_set_str(SETUP_STAGED_KEY, "1");
+}
+
+bool config_setup_staged_or_unreadable(void) {
+    return config_key_lookup(SETUP_STAGED_KEY) != CONFIG_KEY_NOT_FOUND;
 }
 
 bool config_clear_setup_complete(void) {

@@ -236,7 +236,7 @@ int main(void) {
     assert(!kept(SETUP_RESET_FORGET_WIFI, true, true));      /* a factory reset */
     assert(!kept(SETUP_RESET_KEEP_WIFI, true, true));        /* an unpair */
     assert(!kept(SETUP_RESET_KEEP_WIFI, true, false));       /* an unpair whose bonds weren't erased */
-    assert(kept(SETUP_RESET_KEEP_DEVICE_KEY, true, true));   /* a refused token: the same owner */
+    assert(!kept(SETUP_RESET_KEEP_DEVICE_KEY, true, true));  /* a refused token: its owner's data goes too */
     assert(kept(SETUP_RESET_KEEP_WIFI, false, true));        /* nothing erased: still paired */
     return 0;
 }

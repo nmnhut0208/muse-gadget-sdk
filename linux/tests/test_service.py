@@ -865,9 +865,10 @@ def test_select_vm_without_a_default_takes_the_first():
     assert service_module.select_vm(plain)["vm_id"] == "a"
     assert service_module.select_vm(plain, "b")["vm_id"] == "b"
     assert service_module.select_vm([], "b") is None
-    # Matched as the session connects: vm_id, else vm_name.
-    named = [dict(SETUP_VM, vm_id="", vm_name="vm-named"), dict(DEFAULT_VM)]
+    # Matched as the session connects: vm_id, else its URL's first label; never its name.
+    named = [dict(SETUP_VM, vm_id="", vm_name="Kitchen", vm_url="wss://vm-named.example/"), dict(DEFAULT_VM)]
     assert service_module.select_vm(named, "vm-named") is named[0]
+    assert service_module.select_vm(named, "Kitchen") is named[1]
 
 
 def test_an_unpair_heard_late_keeps_a_new_pairing(tmp_path, monkeypatch):
@@ -882,4 +883,105 @@ def test_an_unpair_heard_late_keeps_a_new_pairing(tmp_path, monkeypatch):
     assert config.load_json(config.PAIRING_FILE) == new and config.load_json("notes.json")
     service_module.forget_owner_of(new)
     assert config.load_json(config.PAIRING_FILE) is None and config.load_json("notes.json") is None
+
+
+def _owner_record(n: int) -> dict:
+    return {"access_token": f"synthetic-{n}", "refresh_token": f"fixture-{n}",
+            "access_token_saved_at": int(time.time())}
+
+
+def test_a_pairing_removed_or_replaced_ends_the_session_and_routing_at_once(tmp_path, monkeypatch):
+    # `musegadget unpair` and `musegadget pair --force` run in their own process: the service stops routing local
+    # messages to the old owner's session at once, ends it, and moves to the pairing there is now. A token rotation
+    # keeps the session.
+    monkeypatch.setenv(config.STATE_DIR_ENV, str(tmp_path / "state"))
+    monkeypatch.setattr(service_module, "OWNER_POLL_S", 0.01)
+    sessions = []
+
+    class LocalSession:
+        def __init__(self, **kwargs):
+            self.vm_id = kwargs["vm_id"]
+            self.registered_at = time.monotonic()
+            self.registered = asyncio.Event()
+            self.muse_name = None
+            self.ended = False
+            sessions.append(self)
+
+        async def run(self, stop):
+            self.registered.set()
+            await stop.wait()
+            self.ended = True
+            return Outcome.STOPPED
+
+    def fetched(access, api):
+        return [{"vm_id": access[-1], "is_default": True, "vm_auth_token": "fixture", "vm_name": "fixture"}], 200
+
+    monkeypatch.setattr(service_module.tls, "client_context", lambda: None)
+    monkeypatch.setattr(service_module.muse_api, "fetch_vms_with_status", fetched)
+    monkeypatch.setattr(service_module, "LinkSession", LocalSession)
+    monkeypatch.setattr(service_module, "UNPAIRED_POLL_S", 0.01)
+
+    async def until(check):
+        for _ in range(500):
+            if check():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("timed out")
+
+    async def scenario():
+        config.save_pairing(_owner_record(1))
+        daemon = Service(identity=Identity("02:00:00:00:00:01"), executor=Executor(Account.current()))
+        task = asyncio.create_task(daemon.run())
+        await until(lambda: daemon._routable() is not None)
+        first = daemon._current
+        # A rotation: new tokens, the same owner. The session stays.
+        rotated = {**config.load_json(config.PAIRING_FILE), "access_token": "synthetic-1b", "refresh_token": "r-1b"}
+        config.save_json(config.PAIRING_FILE, rotated)
+        await asyncio.sleep(0.05)
+        assert daemon._routable() is first and not first.ended
+        config.forget_owner()
+        assert daemon._routable() is None   # at once, before the session has noticed
+        await until(lambda: first.ended)
+        config.save_pairing(_owner_record(2))
+        await until(lambda: daemon._routable() is not None and daemon._current is not first)
+        assert daemon._current.vm_id == "2"
+        assert not task.done()   # the service runs on
+        daemon.stop()
+        await asyncio.wait_for(task, 3)
+
+    asyncio.run(scenario())
+
+
+def test_the_vm_chosen_and_its_session_id_match_the_esp32():
+    # protocols/test-vectors/vm-select-v1.json, which esp32/tests/test_vm_select_vectors.py runs too: the same
+    # account entries and setup hint pick the same VM, named by the same id, on both clients.
+    vectors = Path(__file__).resolve().parents[2] / "protocols" / "test-vectors" / "vm-select-v1.json"
+    for case in json.loads(vectors.read_text())["cases"]:
+        vms = [{**vm, "vm_auth_token": "token"} for vm in case["vms"]]
+        chosen = service_module.select_vm(vms, case["preferred"])
+        assert chosen["vm_name"] == case["expect"]["vm_name"], case["name"]
+        assert (muse_api.vm_session_id(chosen) or None) == case["expect"]["session_id"], case["name"]
+
+
+def test_a_session_names_a_vm_listed_without_an_id_by_its_url(tmp_path, monkeypatch):
+    # The id the session connects with is the one the VM was chosen by (vm-select-v1.json): never its name.
+    monkeypatch.setenv(config.STATE_DIR_ENV, str(tmp_path / "state"))
+    named = []
+
+    class LocalSession:
+        def __init__(self, **kwargs):
+            named.append(kwargs["vm_id"])
+            self.registered_at = None
+            self.registered = asyncio.Event()
+
+        async def run(self, stop):
+            return Outcome.CLOSED
+
+    monkeypatch.setattr(service_module, "LinkSession", LocalSession)
+    daemon = Service(identity=Identity("02:00:00:00:00:01"), executor=Executor(Account.current()))
+    vm = {"vm_id": "", "vm_name": "Kitchen", "vm_url": "wss://vm-two.example/", "vm_auth_token": "t"}
+    asyncio.run(daemon._session(vm, {"access_token": "a", "refresh_token": "r"}))
+    bare = {"vm_id": "", "vm_name": "Bare", "vm_url": "wss://localhost/", "vm_auth_token": "t"}
+    assert asyncio.run(daemon._session(bare, {"access_token": "a", "refresh_token": "r"}))[0] is Outcome.CLOSED
+    assert named == ["vm-two"]   # and none for a VM with no id to take
 

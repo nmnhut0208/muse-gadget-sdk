@@ -1861,33 +1861,10 @@ static bool forget_stored_bonds(void) {
     return true;
 }
 
-bool ble_server_forget_bonds(void) {
-    if (ble_server_is_started()) {
-        int rc = ble_store_clear();
-        if (rc != 0) {
-            ESP_LOGE(TAG, "couldn't forget bonded phones (rc=%d)", rc);
-            return false;
-        }
-        /* NimBLE drops a bond from RAM before its NVS delete, so an earlier delete that failed can leave one in
-         * flash that an empty RAM store no longer shows: erase the namespace too (RAM is empty, so they agree). An
-         * image that keeps its bonds in RAM erases an earlier image's there. */
-        if (!forget_stored_bonds()) {
-            return false;
-        }
-        ESP_LOGI(TAG, "forgot all bonded phones");
-        return true;
-    }
-    if (!forget_stored_bonds()) {
-        return false;
-    }
-    ESP_LOGI(TAG, "forgot all bonded phones (BLE off)");
-    return true;
-}
-
 #if CONFIG_BT_NIMBLE_NVS_PERSIST
 // NimBLE's address records (rpa_rec_*: a phone's random address and its identity) outlive ble_gap_unpair() and
-// ble_store_clear() (mg_hogp.c): every one but the kept phone's goes through the store, from RAM and NVS alike, read
-// from its NVS copy since the store can't list them. False: one couldn't be deleted.
+// ble_store_clear() (mg_hogp.c): every one but the kept phone's (keep NULL: every one) goes through the store, from
+// RAM and NVS alike, read from its NVS copy since the store can't list them. False: one couldn't be deleted or read.
 static bool forget_addr_records_but(const ble_addr_t *keep) {
     ble_addr_t gone[MYNEWT_VAL(BLE_STORE_MAX_BONDS) + 1];
     int n = 0;
@@ -1907,7 +1884,7 @@ static bool forget_addr_records_but(const ble_addr_t *keep) {
             ok = false;   // a record it can't read may be an earlier phone's
             continue;
         }
-        if (ble_addr_cmp(&v.peer_addr, keep) != 0) gone[n++] = v.peer_rpa_addr;
+        if (!keep || ble_addr_cmp(&v.peer_addr, keep) != 0) gone[n++] = v.peer_rpa_addr;
     }
     nvs_close(h);
     for (int i = 0; i < n; i++) {
@@ -1923,6 +1900,37 @@ static bool forget_addr_records_but(const ble_addr_t *keep) {
     return ok;
 }
 #endif
+
+bool ble_server_forget_bonds(void) {
+    if (ble_server_is_started()) {
+#if CONFIG_BT_NIMBLE_NVS_PERSIST
+        // The address records first, through the store while their NVS copies still say which they are: a RAM copy
+        // left behind would be written back.
+        bool records = forget_addr_records_but(NULL);
+#else
+        bool records = true;
+#endif
+        int rc = ble_store_clear();
+        if (rc != 0) {
+            ESP_LOGE(TAG, "couldn't forget bonded phones (rc=%d)", rc);
+            return false;
+        }
+        /* NimBLE drops a bond from RAM before its NVS delete, so an earlier delete that failed can leave one in
+         * flash that an empty RAM store no longer shows: erase the namespace too (RAM is empty, so they agree). An
+         * image that keeps its bonds in RAM erases an earlier image's there. */
+        if (!forget_stored_bonds() || !records) {
+            return false;
+        }
+        ESP_LOGI(TAG, "forgot all bonded phones");
+        return true;
+    }
+    if (!forget_stored_bonds()) {
+        return false;
+    }
+    ESP_LOGI(TAG, "forgot all bonded phones (BLE off)");
+    return true;
+}
+
 
 bool ble_server_forget_bonds_but_connected(void) {
     if (!ble_server_is_started() || s_conn_handle == BLE_HS_CONN_HANDLE_NONE) return false;

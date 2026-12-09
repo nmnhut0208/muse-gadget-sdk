@@ -128,6 +128,8 @@ static esp_err_t nvs_open(const char *ns, nvs_open_mode_t mode, nvs_handle_t *h)
 static esp_err_t nvs_erase_all(nvs_handle_t h) { (void)h; bonds_in_nvs = 0; return ESP_OK; }
 static esp_err_t nvs_commit(nvs_handle_t h) { (void)h; return ESP_OK; }
 static void nvs_close(nvs_handle_t h) { (void)h; }
+/* The address records (test_an_owner_change_keeps_the_new_phones_bond covers them). */
+static __attribute__((unused)) bool forget_addr_records_but(const void *keep) { (void)keep; return true; }
 @FN@
 int main(void) {
     for (int on = 0; on < 2; on++) {
@@ -184,6 +186,7 @@ int main(void) {
 #define CONFIG_MUSE_ENABLED 1
 #define CONFIG_MUSE_GADGET_BLE_AUDIO 1
 #define CONFIG_MUSE_WASM_APPS 0
+#define CONFIG_HOMEHUB_ERROR_REPORT 1
 #define BLE_STORE_OBJ_TYPE_PEER_ADDR 7
 #define ESP_OK 0
 #define ESP_ERR_NVS_NOT_FOUND 0x1102
@@ -270,6 +273,8 @@ static int account_forgets;   /* muse_app.c: the voice notes saved to send later
 static void muse_account_forget(void) { account_forgets++; }
 static int clock_forgets;   /* muse_clock.c: the clock's offset */
 static void muse_clock_forget_owner(void) { clock_forgets++; }
+static bool report_waiting;   /* error_report.c: a crash report kept in retained RAM to send */
+static void error_report_discard(void) { report_waiting = false; }
 static int hid_forgets;   /* mg_ble.c: the live HID keymap */
 static void mg_glue_owner_forget(void) { hid_forgets++; }
 static bool wipe_unrecorded;
@@ -385,6 +390,11 @@ int main(void) {
     nbonds = 0;
     nvs_bonds = 1;
     assert(ble_server_forget_bonds() && nvs_bonds == 0);
+    /* Forgetting them all, the stack up, takes the address records through the store too: none stays in RAM to be
+     * written back. */
+    set_bonds();
+    set_addr_records();
+    assert(ble_server_forget_bonds() && nbonds == 0 && addr_records() == (CONFIG_BT_NIMBLE_NVS_PERSIST ? 0 : 3));
     nvs_bonds = 1;
     nvs_fails = true;   /* that erase failed: not forgotten */
     assert(!ble_server_forget_bonds() && nvs_bonds == 1);
@@ -392,12 +402,22 @@ int main(void) {
     /* Unpair and reset: the bonds and what lives in RAM both go, a bond that stayed reported. */
     set_bonds();
     int forgets = owner_forgets, accounts = account_forgets, hids = hid_forgets;
+    report_waiting = true;   /* the last owner's crash report, kept through the restart that follows */
     assert(forget_owner_live(false) && nbonds == 0 && owner_forgets == forgets + 1);
-    assert(account_forgets == accounts + 1 && hid_forgets == hids + 1);
+    assert(account_forgets == accounts + 1 && hid_forgets == hids + 1 && !report_waiting);
     set_bonds();
     clear_fails = true;
+    report_waiting = true;
     assert(!forget_owner_live(false) && owner_forgets == forgets + 2);   /* what lives in RAM still went */
+    assert(!report_waiting);
     clear_fails = false;
+    /* A committed re-setup and a first setup drop it too: never the next owner's. */
+    set_bonds();
+    report_waiting = true;
+    assert(owner_change_forget("t", true, true) && !report_waiting);
+    set_bonds();
+    report_waiting = true;
+    assert(owner_change_forget("t", true, false) && !report_waiting);
     puts("PASS keep the new phone");
     return 0;
 }

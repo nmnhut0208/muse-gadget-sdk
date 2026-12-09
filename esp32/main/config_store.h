@@ -197,6 +197,12 @@ bool config_clear_setup_complete(void);
 // keeps a setup without Wi-Fi credentials.
 bool config_wifi_skipped(void);
 bool config_mark_wifi_skipped(void);
+/* A Wi-Fi setup's credentials stored before its VM check and owner wipe (app.c on_provision): until the setup marker,
+ * boot drops them (setup_boot.h), never taking them for a pair from older firmware. Goes with the pairing. */
+#define SETUP_STAGED_KEY "setup_staged"
+bool config_mark_setup_staged(void);
+/* True when the mark is there or can't be read: a boot never promotes a pair it can't rule out as staged. */
+bool config_setup_staged_or_unreadable(void);
 
 // Re-provisioning a set-up gadget (protocols/README.md, Gadget setup v2): its
 // provisioning overwrites Link's setup keys (the tokens, the proof key, the

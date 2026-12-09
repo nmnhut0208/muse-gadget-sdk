@@ -914,8 +914,14 @@ static void test_reprovision(void)
 	resetup_wait = true;
 	handshake_again();
 	CHECK(mg_token_proof_matched()); /* nothing is replaced before the commit */
+	/* The last owner's settings beside the setup (a first setup kept what was
+	 * set before it): another owner's commit erases them. */
+	CHECK(settings_save_one("mg/cfg", "c", 1) == 0 && settings_save_one("mg/clk", "k", 1) == 0);
+	int owner_forgets = host_owner_forgets;
 	provision("access-two", "refresh-2");
 	CHECK(status_is(app_recv_enc(), "auth_ok"));
+	CHECK(host_settings_len("mg/cfg") < 0 && host_settings_len("mg/clk") < 0 &&
+	      host_owner_forgets == owner_forgets + 1);
 	/* The commit replaced tokens and K, and the proof made with the old K
 	 * no longer stands. */
 	CHECK(!mg_token_proof_matched());
@@ -1000,11 +1006,20 @@ static void test_reprovision(void)
 	connect();
 	handshake();
 	int boosts = host_adv_boosts;
+	/* What the owner left beside the setup goes with it (the gadget's
+	 * settings, the phone's clock offset, the last crash's breadcrumb, a key
+	 * added later), live copies too; the unit's power-off state stays. */
+	CHECK(settings_save_one("mg/cfg", "c", 1) == 0 && settings_save_one("mg/clk", "k", 1) == 0 &&
+	      settings_save_one("mg/crash", "x", 1) == 0 && settings_save_one("mg/later", "l", 1) == 0 &&
+	      settings_save_one("mg/off", "o", 1) == 0);
+	int unpair_forgets = host_owner_forgets;
 
 	app_send_enc("{\"action\":\"unpair\"}");
 	CHECK(status_is(app_recv_enc(), "unpaired"));
 	CHECK(host_adv_boosts == boosts + 1); /* fast again for setup */
-	CHECK(!mg_setup_store_complete() && host_settings_count() == 0 && mg_setup_advertise_link());
+	CHECK(!mg_setup_store_complete() && host_settings_count() == 1 && mg_setup_advertise_link());
+	CHECK(host_settings_len("mg/off") == 1 && host_owner_forgets == unpair_forgets + 1);
+	(void)settings_delete("mg/off");
 	mg_setup_disconnected();
 }
 
