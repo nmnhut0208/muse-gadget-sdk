@@ -29,12 +29,13 @@ import hashlib
 import json
 import re
 
-# JSON keys whose values are secrets, in Link setup records, device status and
-# the bench tools' own records.
-SECRET_KEYS = frozenset({
-    "sdk_token", "access_token", "refresh_token", "auth_token", "device_token", "token",
-    "hatch_token", "password", "passphrase", "psk", "wifi_password", "proof_key", "secret",
-})
+# JSON keys whose values are secrets. Every secret a gadget client stores or
+# hands on is named for what it is (sdk_token, access_token, refresh_token,
+# vm_auth_token, device_key, proof_key, password, wifi_password, psk, ...), so a
+# key is a secret's when it is one of these words or ends in "_" and one of them
+# or "key": one added later is masked too, with no list to keep up.
+SECRET_KEY = r"(?:[A-Za-z0-9]+_)*(?:token|password|passphrase|psk|secret)|(?:[A-Za-z0-9]+_)+key"
+_SECRET_KEY = re.compile(SECRET_KEY, re.I)
 
 # An SDK token (mgst_ and base64url), however much of it is there.
 _SDK_TOKEN = re.compile(r"mgst_[A-Za-z0-9_-]{4,}")
@@ -45,12 +46,17 @@ _BEARER = re.compile(r"\b(Bearer\s+(?:hatch_refresh:)?|hatch_refresh:)([A-Za-z0-
 # one never closed is masked to the end of its line.
 _JSON_FIELD = re.compile(
     r"""(["'](?:%s)["']\s*:\s*)(?:"((?:[^"\\\r\n]|\\.)*)("?)|'((?:[^'\\\r\n]|\\.)*)('?))"""
-    % "|".join(sorted(SECRET_KEYS)), re.I)
+    % SECRET_KEY, re.I)
 # Console commands that carry one: >sdk_token=..., hatch.token=..., hatch.token+=...
 _CONSOLE_SET = re.compile(r"((?:^|[>\s])(?:sdk_token|hatch\.token\+?|token)=)(\S+)", re.I)
 # ...and a Wi-Fi password, which may hold spaces: the rest of the line after
 # wifi.pass= or wifi=ssid, is masked.
 _CONSOLE_PASS = re.compile(r"((?:^|[>\s])(?:wifi\.pass=|wifi=[^,\r\n]*,))([^\r\n]+)", re.I)
+
+
+def is_secret_key(name: object) -> bool:
+    """Whether a record's key names a secret (SECRET_KEY)."""
+    return isinstance(name, str) and _SECRET_KEY.fullmatch(name) is not None
 
 
 def fingerprint(secret: str | bytes | None) -> str:
@@ -91,7 +97,7 @@ def redact_bytes(data: bytes) -> bytes:
 def redact_record(obj):
     """A copy of a record (dicts, lists, strings) with secret values masked."""
     if isinstance(obj, dict):
-        return {k: (_mask(v) if isinstance(k, str) and k.lower() in SECRET_KEYS and isinstance(v, (str, bytes))
+        return {k: (_mask(v) if is_secret_key(k) and isinstance(v, (str, bytes))
                     and v else redact_record(v)) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return type(obj)(redact_record(v) for v in obj)
