@@ -75,9 +75,10 @@ export function sha256Hex(bytes) {
 
 // ---- Masking secrets: esp32/tools/redact.py's rule, line for line ----------
 
-// JSON keys whose values are secrets: one of these words, or one ending in "_"
-// and one of them or "key" (redact.py SECRET_KEY).
-const SECRET_KEY = "(?:[A-Za-z0-9]+_)*(?:token|password|passphrase|psk|secret)|(?:[A-Za-z0-9]+_)+key";
+// JSON keys whose values are secrets: one of these words, one ending in "_"
+// and one of them or "key", or a device key's id (redact.py SECRET_KEY).
+const SECRET_KEY = "(?:[A-Za-z0-9]+_)*(?:token|password|passphrase|psk|secret)|(?:[A-Za-z0-9]+_)+key"
+  + "|(?:[A-Za-z0-9]+_)*key_id";
 
 const SDK_TOKEN = /mgst_[A-Za-z0-9_-]{4,}/g;
 const BEARER = /\b(Bearer\s+(?:hatch_refresh:)?|hatch_refresh:)([A-Za-z0-9._~+/=-]{8,})/g;

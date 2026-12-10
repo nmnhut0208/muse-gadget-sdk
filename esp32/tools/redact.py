@@ -33,8 +33,11 @@ import re
 # hands on is named for what it is (sdk_token, access_token, refresh_token,
 # vm_auth_token, device_key, proof_key, password, wifi_password, psk, ...), so a
 # key is a secret's when it is one of these words or ends in "_" and one of them
-# or "key": one added later is masked too, with no list to keep up.
-SECRET_KEY = r"(?:[A-Za-z0-9]+_)*(?:token|password|passphrase|psk|secret)|(?:[A-Za-z0-9]+_)+key"
+# or "key": one added later is masked too, with no list to keep up. A device
+# key's id (key_id, device_key_id) is masked as well: the firmware logs only
+# its hint (device_key_id_hint()).
+SECRET_KEY = (r"(?:[A-Za-z0-9]+_)*(?:token|password|passphrase|psk|secret)|(?:[A-Za-z0-9]+_)+key"
+              r"|(?:[A-Za-z0-9]+_)*key_id")
 _SECRET_KEY = re.compile(SECRET_KEY, re.I)
 
 # An SDK token (mgst_ and base64url), however much of it is there.
